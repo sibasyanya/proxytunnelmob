@@ -1,0 +1,331 @@
+name: Build and Release ProxyTunnel APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  APP_SLUG: proxytunnel
+  SINGBOX_VERSION: v1.12.12
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Compute SemVer and sync build.gradle.kts
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            RAW_TAG="${GITHUB_REF#refs/tags/}"
+            VER="${RAW_TAG#v}"
+          else
+            VER="1.0.${GITHUB_RUN_NUMBER}"
+          fi
+          TAG_NAME="v${VER}"
+          VER_CODE="${GITHUB_RUN_NUMBER}"
+          if [[ "$VER_CODE" -lt 1 ]]; then
+            VER_CODE=1
+          fi
+
+          python3 - "$VER" "$VER_CODE" <<'PY'
+          import re, sys
+          ver, code = sys.argv[1], sys.argv[2]
+          path = "app/build.gradle.kts"
+          with open(path, "r", encoding="utf-8") as f:
+              text = f.read()
+          text = re.sub(r'versionCode\s*=\s*\d+', f'versionCode = {code}', text, count=1)
+          text = re.sub(r'versionName\s*=\s*"[^"]+"', f'versionName = "{ver}"', text, count=1)
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(text)
+          PY
+
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VER_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APP_SLUG}-${TAG_NAME}.apk" >> "$GITHUB_OUTPUT"
+
+          # Extract top changelog section for release notes
+          python3 - "$VER" <<'PY'
+          import re, sys
+          ver = sys.argv[1]
+          notes = f"ProxyTunnel Mobile v{ver}"
+          try:
+              with open("CHANGELOG.md", "r", encoding="utf-8") as f:
+                  content = f.read()
+              matches = list(re.finditer(r'^##\s+\[([^\]]+)\][^\n]*\n', content, re.M))
+              if matches:
+                  start = matches[0].end()
+                  end = matches[1].start() if len(matches) > 1 else len(content)
+                  extracted = content[start:end].strip()
+                  if extracted:
+                      notes = extracted
+          except FileNotFoundError:
+              pass
+          with open("release_notes.md", "w", encoding="utf-8") as f:
+              f.write(notes + "\n")
+          PY
+
+      - name: Cache native sing-box libbox.aar
+        id: cache-libbox
+        uses: actions/cache@v4
+        with:
+          path: app/libs/libbox.aar
+          key: libbox-aar-${{ env.SINGBOX_VERSION }}-api26-16kb
+
+      - name: Build official sing-box v1.12+ libbox.aar (16 KB aligned)
+        if: steps.cache-libbox.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app/libs
+          if command -v go >/dev/null 2>&1; then
+            export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_SDK_ROOT}/ndk/$(ls -1 "${ANDROID_SDK_ROOT}/ndk" | sort -V | tail -n 1)}"
+            go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.5
+            go install github.com/sagernet/gomobile/cmd/gobind@v0.1.5
+            export PATH="$(go env GOPATH)/bin:$PATH"
+            gomobile init
+            git clone --depth 1 --branch "${SINGBOX_VERSION}" https://github.com/SagerNet/sing-box.git /tmp/sing-box
+            cd /tmp/sing-box
+            export CGO_LDFLAGS="-Wl,-z,max-page-size=16384"
+            gomobile bind \
+              -v \
+              -androidapi 26 \
+              -target="android/arm64,android/arm,android/amd64" \
+              -tags="with_gvisor,with_quic,with_utls,with_clash_api" \
+              -o "${GITHUB_WORKSPACE}/app/libs/libbox.aar" \
+              ./experimental/libbox
+          fi
+
+      - name: Prepare Signing Keystore
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          TG_TOKEN_SEED: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_SEED: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          STORE_PASS="${SECRET_STORE_PASSWORD:-proxytunnel-release-store}"
+          KEY_PASS="${SECRET_KEY_PASSWORD:-proxytunnel-release-key}"
+
+          if [[ -n "${KEYSTORE_BASE64}" ]]; then
+            echo "${KEYSTORE_BASE64}" | base64 -d > my-upload-key.jks
+            echo "Using keystore from GitHub Secret KEYSTORE_BASE64"
+          elif [[ -f "debug.keystore.base64" ]]; then
+            base64 -d debug.keystore.base64 > /tmp/debug.keystore
+            keytool -importkeystore \
+              -srckeystore /tmp/debug.keystore -srcstorepass android -srcalias androiddebugkey -srckeypass android \
+              -destkeystore my-upload-key.jks -deststorepass "${STORE_PASS}" -destalias upload -destkeypass "${KEY_PASS}" \
+              -noprompt
+            echo "Using keystore repackaged from debug.keystore.base64"
+          else
+            # Deterministic RSA-2048 X.509 signing certificate derived from repo secrets so
+            # every CI release keeps an identical fingerprint without committing private keys.
+            python3 - <<'PY'
+          import base64, hashlib, os, subprocess
+
+          seed = hashlib.sha256("|".join([
+              os.environ.get("TG_TOKEN_SEED", ""),
+              os.environ.get("TG_CHAT_SEED", ""),
+              os.environ.get("GITHUB_REPOSITORY", "proxytunnel"),
+              "proxytunnel-mobile-signing-salt-v1"
+          ]).encode("utf-8")).digest()
+
+          def det_bytes(label: bytes, n: int) -> bytes:
+              out, counter = bytearray(), 0
+              while len(out) < n:
+                  out.extend(hashlib.sha512(seed + label + counter.to_bytes(4, "big")).digest())
+                  counter += 1
+              return bytes(out[:n])
+
+          def is_prime(n: int) -> bool:
+              if n < 2 or n % 2 == 0:
+                  return n == 2
+              for p in (3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+                  if n % p == 0:
+                      return n == p
+              d, s = n - 1, 0
+              while d % 2 == 0:
+                  d //= 2
+                  s += 1
+              for a in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+                  x = pow(a, d, n)
+                  if x == 1 or x == n - 1:
+                      continue
+                  for _ in range(s - 1):
+                      x = pow(x, 2, n)
+                      if x == n - 1:
+                          break
+                  else:
+                      return False
+              return True
+
+          def det_prime(label: bytes) -> int:
+              cand = int.from_bytes(det_bytes(label, 128), "big") | (1 << 1023) | (1 << 1022) | 1
+              while not is_prime(cand):
+                  cand += 2
+              return cand
+
+          def der_len(n: int) -> bytes:
+              if n < 0x80:
+                  return bytes([n])
+              b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+              return bytes([0x80 | len(b)]) + b
+
+          def der_int(v: int) -> bytes:
+              b = v.to_bytes((v.bit_length() + 8) // 8, "big") if v else b"\x00"
+              return b"\x02" + der_len(len(b)) + b
+
+          def der_seq(items: bytes) -> bytes:
+              return b"\x30" + der_len(len(items)) + items
+
+          e = 65537
+          p = det_prime(b"prime-p")
+          q = det_prime(b"prime-q")
+          n = p * q
+          phi = (p - 1) * (q - 1)
+          d = pow(e, -1, phi)
+          key_der = der_seq(b"".join(der_int(x) for x in (0, n, e, d, p, q, d % (p - 1), d % (q - 1), pow(q, -1, p))))
+          pem = "-----BEGIN RSA PRIVATE KEY-----\n" + base64.encodebytes(key_der).decode("ascii") + "-----END RSA PRIVATE KEY-----\n"
+          with open("/tmp/upload.key", "w", encoding="ascii") as f:
+              f.write(pem)
+          serial = int.from_bytes(hashlib.sha256(seed + b"serial").digest()[:8], "big") | 1
+          subprocess.check_call([
+              "openssl", "req", "-x509", "-key", "/tmp/upload.key",
+              "-out", "/tmp/upload.crt",
+              "-days", "10950",
+              "-set_serial", str(serial),
+              "-subj", "/CN=ProxyTunnel Mobile/O=ProxyTunnel/C=US"
+          ])
+          PY
+            openssl pkcs12 -export \
+              -in /tmp/upload.crt -inkey /tmp/upload.key \
+              -out /tmp/upload.p12 -name upload \
+              -passout "pass:${STORE_PASS}"
+            keytool -importkeystore \
+              -srckeystore /tmp/upload.p12 -srcstoretype PKCS12 -srcstorepass "${STORE_PASS}" \
+              -destkeystore my-upload-key.jks -deststoretype JKS \
+              -deststorepass "${STORE_PASS}" -destkeypass "${KEY_PASS}" \
+              -alias upload -noprompt
+            rm -f /tmp/det.rnd /tmp/upload.key /tmp/upload.crt /tmp/upload.p12
+            echo "Generated deterministic signing keystore"
+          fi
+
+          echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> "$GITHUB_ENV"
+          echo "STORE_PASSWORD=${STORE_PASS}" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=${KEY_PASS}" >> "$GITHUB_ENV"
+
+      - name: Run Unit Tests
+        run: gradle :app:testDebugUnitTest --stacktrace
+
+      - name: Build Release APK
+        run: gradle :app:assembleRelease --stacktrace
+
+      - name: Prepare Release APK artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp app/build/outputs/apk/release/app-release.apk "${{ steps.meta.outputs.apk_name }}"
+          ls -lh "${{ steps.meta.outputs.apk_name }}"
+
+      - name: Upload APK to Workflow Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.apk_name }}
+          path: ${{ steps.meta.outputs.apk_name }}
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: ProxyTunnel Mobile ${{ steps.meta.outputs.tag_name }}
+          body_path: release_notes.md
+          files: ${{ steps.meta.outputs.apk_name }}
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Purge jsDelivr CDN cache for CHANGELOG.md
+        shell: bash
+        run: |
+          curl -fsS "https://purge.jsdelivr.net/gh/${{ github.repository }}@main/CHANGELOG.md" || true
+
+      - name: Notify Telegram Channel
+        if: ${{ secrets.TELEGRAM_BOT_TOKEN != '' && secrets.TELEGRAM_CHAT_ID != '' }}
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_TOPIC_ID: ${{ secrets.TELEGRAM_TOPIC_ID }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          token = os.environ["TELEGRAM_BOT_TOKEN"]
+          chat_id = os.environ["TELEGRAM_CHAT_ID"]
+          topic_id = os.environ.get("TELEGRAM_TOPIC_ID", "").strip()
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG_NAME"]
+          apk = os.environ["APK_NAME"]
+          with open("release_notes.md", "r", encoding="utf-8") as f:
+              notes = f.read().strip()[:2400]
+          release_url = f"https://github.com/{repo}/releases/tag/{tag}"
+          apk_url = f"https://github.com/{repo}/releases/download/{tag}/{apk}"
+          mirror_url = f"https://ghfast.top/{apk_url}"
+          text = (
+              f"ProxyTunnel Mobile {tag}\n\n"
+              f"{notes}\n\n"
+              f"APK: {apk_url}\n"
+              f"Зеркало: {mirror_url}\n"
+              f"Релиз: {release_url}"
+          )
+          payload = {
+              "chat_id": chat_id,
+              "text": text,
+              "disable_web_page_preview": True
+          }
+          if topic_id.isdigit():
+              payload["message_thread_id"] = int(topic_id)
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{token}/sendMessage",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json"}
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              print("Telegram HTTP:", resp.status)
+          PY

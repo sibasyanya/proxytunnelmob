@@ -1,0 +1,288 @@
+package com.example.core
+
+import com.example.data.ProxyValidator
+import com.example.model.DnsProvider
+import com.example.model.DomainMatchType
+import com.example.model.DomainRule
+import com.example.model.DomainRuleAction
+import com.example.model.ProxyProtocol
+import com.example.model.ProxyServer
+import com.example.model.TunnelSettings
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.Types
+
+object SingBoxConfigGenerator {
+
+    private val moshi = Moshi.Builder().build()
+    private val mapType = Types.newParameterizedType(
+        Map::class.java,
+        String::class.java,
+        Any::class.java
+    )
+    private val mapAdapter = moshi.adapter<Map<String, Any>>(mapType).indent("  ")
+
+    fun resolveDnsTargetIp(settings: TunnelSettings): String {
+        return when (settings.dnsProvider) {
+            DnsProvider.CLOUDFLARE -> "1.1.1.1"
+            DnsProvider.GOOGLE -> "8.8.8.8"
+            DnsProvider.QUAD9 -> "9.9.9.9"
+            DnsProvider.TCP -> "1.1.1.1"
+            DnsProvider.CUSTOM -> {
+                val raw = settings.customDns.trim()
+                    .removePrefix("https://")
+                    .removePrefix("http://")
+                    .substringBefore('/')
+                if (raw.isNotEmpty()) raw else "1.1.1.1"
+            }
+        }
+    }
+
+    /**
+     * Generates a strict sing-box v1.12+ JSON configuration:
+     * - DNS servers use `type` + `server` (never deprecated `address`)
+     * - `route.default_domain_resolver` is set to `"dns-direct"`
+     * - Ordered routing rules: sniff -> hijack-dns -> port 53 hijack -> private bypass ->
+     *   proxy bypass -> IPv6 reject -> QUIC/UDP 443 reject -> HTTP UDP reject -> custom domain rules
+     */
+    fun generate(
+        proxy: ProxyServer,
+        settings: TunnelSettings,
+        domainRules: List<DomainRule> = emptyList(),
+        redactPasswords: Boolean = false
+    ): String {
+        val dnsRemote = buildRemoteDnsServer(settings)
+        val dnsDirect = linkedMapOf<String, Any>(
+            "tag" to "dns-direct",
+            "type" to "local"
+        )
+
+        val dnsConfig = linkedMapOf<String, Any>(
+            "servers" to listOf(dnsRemote, dnsDirect),
+            "final" to "dns-remote",
+            "strategy" to if (settings.ipv6Block) "ipv4_only" else "prefer_ipv4",
+            "independent_cache" to true
+        )
+
+        val tunAddresses = if (settings.ipv6Block) {
+            listOf("172.19.0.1/30")
+        } else {
+            listOf("172.19.0.1/30", "fdfe:dcba:9876::1/126")
+        }
+
+        val tunInbound = linkedMapOf<String, Any>(
+            "type" to "tun",
+            "tag" to "tun-in",
+            "interface_name" to "tun0",
+            "address" to tunAddresses,
+            "mtu" to settings.mtu.coerceIn(1280, 1500),
+            "auto_route" to true,
+            "strict_route" to true,
+            "stack" to "system"
+        )
+
+        val proxyOutbound = linkedMapOf<String, Any>(
+            "type" to if (proxy.protocol == ProxyProtocol.SOCKS5) "socks" else "http",
+            "tag" to "proxy",
+            "server" to proxy.host.trim(),
+            "server_port" to proxy.port
+        )
+        if (proxy.protocol == ProxyProtocol.SOCKS5) {
+            proxyOutbound["version"] = "5"
+        }
+        if (proxy.username.isNotBlank()) {
+            proxyOutbound["username"] = proxy.username
+        }
+        if (proxy.password.isNotBlank()) {
+            proxyOutbound["password"] = if (redactPasswords) "***" else proxy.password
+        }
+
+        val directOutbound = linkedMapOf<String, Any>(
+            "type" to "direct",
+            "tag" to "direct"
+        )
+
+        val routeRules = mutableListOf<Map<String, Any>>()
+
+        // 1) Protocol sniff
+        routeRules.add(linkedMapOf("action" to "sniff"))
+
+        // 2) DNS protocol hijack
+        routeRules.add(
+            linkedMapOf(
+                "protocol" to "dns",
+                "action" to "hijack-dns"
+            )
+        )
+
+        // 3) Port 53 hijack (prevents DNS leaks to local router 192.168.x.1:53)
+        routeRules.add(
+            linkedMapOf(
+                "port" to 53,
+                "action" to "hijack-dns"
+            )
+        )
+
+        // 4) Bypass LAN private subnets
+        if (settings.bypassLan) {
+            routeRules.add(
+                linkedMapOf(
+                    "ip_is_private" to true,
+                    "outbound" to "direct"
+                )
+            )
+        }
+
+        // 5) Direct route for the proxy server itself to prevent routing loops
+        val trimmedHost = proxy.host.trim()
+        if (ProxyValidator.isIpv4(trimmedHost)) {
+            routeRules.add(
+                linkedMapOf(
+                    "ip_cidr" to listOf("$trimmedHost/32"),
+                    "outbound" to "direct"
+                )
+            )
+        } else if (trimmedHost.isNotEmpty()) {
+            routeRules.add(
+                linkedMapOf(
+                    "domain" to listOf(trimmedHost),
+                    "outbound" to "direct"
+                )
+            )
+        }
+
+        // 6) IPv6 leak block
+        if (settings.ipv6Block) {
+            routeRules.add(
+                linkedMapOf(
+                    "ip_cidr" to listOf("::/0"),
+                    "action" to "reject"
+                )
+            )
+        }
+
+        // 7) QUIC & UDP 443 reject
+        if (settings.quicBlock || proxy.protocol == ProxyProtocol.HTTP) {
+            routeRules.add(
+                linkedMapOf(
+                    "protocol" to "quic",
+                    "action" to "reject"
+                )
+            )
+            routeRules.add(
+                linkedMapOf(
+                    "network" to "udp",
+                    "port" to 443,
+                    "action" to "reject"
+                )
+            )
+        }
+
+        // 8) Reject all UDP when HTTP CONNECT proxy is selected (HTTP CONNECT is TCP-only)
+        if (proxy.protocol == ProxyProtocol.HTTP) {
+            routeRules.add(
+                linkedMapOf(
+                    "network" to "udp",
+                    "action" to "reject"
+                )
+            )
+        }
+
+        // 9) Optional user domain routing rules
+        domainRules.forEach { rule ->
+            val normalized = ProxyValidator.normalizeDomainPattern(rule.pattern)
+            if (normalized.isNotEmpty()) {
+                val entry = linkedMapOf<String, Any>()
+                when (rule.matchType) {
+                    DomainMatchType.SUFFIX -> entry["domain_suffix"] = listOf(normalized)
+                    DomainMatchType.DOMAIN -> entry["domain"] = listOf(normalized.removePrefix("."))
+                    DomainMatchType.KEYWORD -> entry["domain_keyword"] = listOf(normalized)
+                }
+                when (rule.action) {
+                    DomainRuleAction.DIRECT -> entry["outbound"] = "direct"
+                    DomainRuleAction.PROXY -> entry["outbound"] = "proxy"
+                    DomainRuleAction.REJECT -> entry["action"] = "reject"
+                }
+                routeRules.add(entry)
+            }
+        }
+
+        val routeConfig = linkedMapOf<String, Any>(
+            "rules" to routeRules,
+            "final" to "proxy",
+            "auto_detect_interface" to true,
+            "default_domain_resolver" to "dns-direct"
+        )
+
+        val root = linkedMapOf<String, Any>(
+            "log" to linkedMapOf(
+                "level" to "info",
+                "timestamp" to true
+            ),
+            "dns" to dnsConfig,
+            "inbounds" to listOf(tunInbound),
+            "outbounds" to listOf(proxyOutbound, directOutbound),
+            "route" to routeConfig
+        )
+
+        return mapAdapter.toJson(root)
+    }
+
+    private fun buildRemoteDnsServer(settings: TunnelSettings): Map<String, Any> {
+        return when (settings.dnsProvider) {
+            DnsProvider.CLOUDFLARE -> linkedMapOf(
+                "tag" to "dns-remote",
+                "type" to "https",
+                "server" to "1.1.1.1",
+                "path" to "/dns-query",
+                "detour" to "proxy"
+            )
+            DnsProvider.GOOGLE -> linkedMapOf(
+                "tag" to "dns-remote",
+                "type" to "https",
+                "server" to "8.8.8.8",
+                "path" to "/dns-query",
+                "detour" to "proxy"
+            )
+            DnsProvider.QUAD9 -> linkedMapOf(
+                "tag" to "dns-remote",
+                "type" to "https",
+                "server" to "9.9.9.9",
+                "path" to "/dns-query",
+                "detour" to "proxy"
+            )
+            DnsProvider.TCP -> linkedMapOf(
+                "tag" to "dns-remote",
+                "type" to "tcp",
+                "server" to "1.1.1.1",
+                "detour" to "proxy"
+            )
+            DnsProvider.CUSTOM -> {
+                val raw = settings.customDns.trim()
+                if (raw.startsWith("https://")) {
+                    val withoutScheme = raw.removePrefix("https://")
+                    val host = withoutScheme.substringBefore('/').ifBlank { "1.1.1.1" }
+                    val path = if (withoutScheme.contains('/')) {
+                        "/" + withoutScheme.substringAfter('/')
+                    } else {
+                        "/dns-query"
+                    }
+                    linkedMapOf(
+                        "tag" to "dns-remote",
+                        "type" to "https",
+                        "server" to host,
+                        "path" to path,
+                        "detour" to "proxy"
+                    )
+                } else {
+                    val server = raw.ifBlank { "1.1.1.1" }
+                    linkedMapOf(
+                        "tag" to "dns-remote",
+                        "type" to "tcp",
+                        "server" to server,
+                        "detour" to "proxy"
+                    )
+                }
+            }
+        }
+    }
+}

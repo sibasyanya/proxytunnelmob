@@ -1,0 +1,520 @@
+package com.example.vpn
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.TrafficStats
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.service.quicksettings.TileService
+import androidx.core.app.NotificationCompat
+import com.example.MainActivity
+import com.example.R
+import com.example.core.CidrRouteCalculator
+import com.example.core.LogFormatter
+import com.example.core.ProxyHealthChecker
+import com.example.core.SingBoxConfigGenerator
+import com.example.data.ProxyRepository
+import com.example.data.ProxyTunnelDatabase
+import com.example.data.ProxyValidator
+import com.example.data.SettingsRepository
+import com.example.model.AppLanguage
+import com.example.model.ProxyServer
+import com.example.model.SplitTunnelMode
+import com.example.model.TunnelSettings
+import com.example.model.TunnelStatus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+class ProxyVpnService : VpnService() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var startJob: Job? = null
+    private var statsJob: Job? = null
+
+    private var tunInterface: ParcelFileDescriptor? = null
+    private var singBoxBridge: SingBoxCoreBridge? = null
+    private var kotlinTunEngine: KotlinTunEngine? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private var activeProxy: ProxyServer? = null
+    private var activeSettings: TunnelSettings? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        ensureNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopTunnel(clearError = true)
+                return START_NOT_STICKY
+            }
+            ACTION_RESTART -> {
+                startJob?.cancel()
+                startJob = serviceScope.launch {
+                    tearDownEnginesOnly()
+                    startTunnelInternal()
+                }
+                return START_STICKY
+            }
+            else -> {
+                startJob?.cancel()
+                startJob = serviceScope.launch {
+                    startTunnelInternal()
+                }
+                return START_STICKY
+            }
+        }
+    }
+
+    override fun onRevoke() {
+        TunnelRuntimeState.appendLog("WARN", "VPN permission revoked by system")
+        stopTunnel(clearError = true)
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        stopTunnel(clearError = false)
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private suspend fun startTunnelInternal() {
+        val db = ProxyTunnelDatabase.getInstance(applicationContext)
+        val proxyRepo = ProxyRepository(db.proxyServerDao(), db.domainRuleDao())
+        val settingsRepo = SettingsRepository(applicationContext)
+
+        val settings = settingsRepo.getSettingsOnce()
+        val allProxies = proxyRepo.getAllProxiesOnce()
+        val domainRules = proxyRepo.getAllDomainRulesOnce()
+        val isRussian = settings.language == AppLanguage.RU
+
+        TunnelRuntimeState.registerSensitivePasswords(allProxies.map { it.password })
+
+        val proxy = allProxies.firstOrNull { it.id == settings.activeProxyId } ?: allProxies.firstOrNull()
+        if (proxy == null) {
+            val msg = if (isRussian) "Не выбран прокси-сервер" else "No proxy server selected"
+            TunnelRuntimeState.appendLog("ERROR", msg)
+            TunnelRuntimeState.setStatus(TunnelStatus.ERROR, error = msg)
+            stopSelf()
+            return
+        }
+
+        activeProxy = proxy
+        activeSettings = settings
+        val configHash = TunnelRuntimeState.computeTunnelConfigHash(settings)
+
+        TunnelRuntimeState.setStatus(
+            status = TunnelStatus.CONNECTING,
+            proxyId = proxy.id,
+            configHash = configHash
+        )
+        startForegroundWithNotification(
+            buildNotification(
+                title = if (isRussian) "Подключение..." else "Connecting...",
+                content = "${proxy.name} (${proxy.endpointLabel})",
+                isRussian = isRussian
+            )
+        )
+        requestTileSync()
+
+        TunnelRuntimeState.appendLog(
+            "INFO",
+            "Connecting to ${proxy.protocol.displayLabel} ${proxy.host}:${proxy.port}"
+        )
+
+        // Verify real upstream proxy reachability & authentication before routing traffic
+        val precheck = ProxyHealthChecker.testProxy(proxy, isRussian)
+        if (!precheck.success) {
+            val err = precheck.errorMessage
+                ?: if (isRussian) "Ошибка подключения к прокси" else "Proxy connection failed"
+            TunnelRuntimeState.appendLog("ERROR", "Proxy handshake failed: $err")
+            TunnelRuntimeState.setStatus(TunnelStatus.ERROR, error = err)
+            stopForegroundCompat()
+            requestTileSync()
+            stopSelf()
+            return
+        }
+        precheck.latencyMs?.let { ms ->
+            proxyRepo.updateProxyHealth(proxy.id, ms, null)
+            TunnelRuntimeState.appendLog("INFO", "Proxy handshake verified ($ms ms)")
+        }
+
+        val singBoxJson = SingBoxConfigGenerator.generate(
+            proxy = proxy,
+            settings = settings,
+            domainRules = domainRules,
+            redactPasswords = false
+        )
+
+        registerNetworkCallback()
+
+        val bridge = SingBoxCoreBridge(
+            context = applicationContext,
+            vpnService = this,
+            onOpenTun = {
+                val pfd = establishTun(proxy, settings)
+                tunInterface = pfd
+                pfd?.detachFd() ?: -1
+            },
+            onLog = { level, msg ->
+                TunnelRuntimeState.appendLog(level, msg)
+            }
+        )
+
+        val startedWithLibbox = if (bridge.isAvailable()) {
+            TunnelRuntimeState.appendLog("INFO", "Initializing sing-box v1.12+ native libbox core")
+            val ok = bridge.start(singBoxJson)
+            if (ok) {
+                singBoxBridge = bridge
+            }
+            ok
+        } else {
+            false
+        }
+
+        val engineLabel = if (startedWithLibbox) {
+            "sing-box libbox v1.12+"
+        } else {
+            val pfd = establishTun(proxy, settings)
+            if (pfd == null) {
+                val err = if (isRussian) "Не удалось создать TUN-интерфейс" else "Failed to create TUN interface"
+                TunnelRuntimeState.appendLog("ERROR", err)
+                TunnelRuntimeState.setStatus(TunnelStatus.ERROR, error = err)
+                stopForegroundCompat()
+                requestTileSync()
+                stopSelf()
+                return
+            }
+            tunInterface = pfd
+            val engine = KotlinTunEngine(
+                vpnService = this,
+                tunFd = pfd,
+                proxy = proxy,
+                settings = settings,
+                onLog = { level, msg -> TunnelRuntimeState.appendLog(level, msg) }
+            )
+            kotlinTunEngine = engine
+            engine.start()
+            TunnelRuntimeState.appendLog(
+                "INFO",
+                "Started built-in TUN engine (sing-box config ready; bundle app/libs/libbox.aar for native libbox)"
+            )
+            "ProxyTunnel TUN"
+        }
+
+        TunnelRuntimeState.setStatus(
+            status = TunnelStatus.CONNECTED,
+            engineName = engineLabel,
+            error = null,
+            proxyId = proxy.id,
+            configHash = configHash
+        )
+        TunnelRuntimeState.appendLog(
+            "INFO",
+            "Tunnel active ($engineLabel), MTU=${settings.mtu}, BypassLAN=${settings.bypassLan}, IPv6Block=${settings.ipv6Block}"
+        )
+        requestTileSync()
+        startTrafficMonitor(proxy, isRussian, startedWithLibbox)
+    }
+
+    private fun establishTun(proxy: ProxyServer, settings: TunnelSettings): ParcelFileDescriptor? {
+        val builder = Builder()
+            .setSession("ProxyTunnel")
+            .setMtu(settings.mtu.coerceIn(1280, 1500))
+            .addAddress("172.19.0.1", 30)
+
+        if (!settings.ipv6Block) {
+            builder.addAddress("fdfe:dcba:9876::1", 126)
+            builder.addRoute("::", 0)
+        }
+
+        // DNS server routed inside TUN
+        val dnsIp = SingBoxConfigGenerator.resolveDnsTargetIp(settings)
+        if (ProxyValidator.isIpv4(dnsIp)) {
+            builder.addDnsServer(dnsIp)
+        } else {
+            builder.addDnsServer("1.1.1.1")
+        }
+
+        // CRITICAL Loop Prevention #3 + Bypass LAN:
+        // Exclude proxy IPv4 /32 and private LAN CIDRs from TUN routes
+        val excludedProxyIpv4 = if (ProxyValidator.isIpv4(proxy.host.trim())) proxy.host.trim() else null
+        val routes = CidrRouteCalculator.computeIncludedIpv4Routes(
+            bypassLan = settings.bypassLan,
+            excludedIpv4Host = excludedProxyIpv4
+        )
+        for (route in routes) {
+            builder.addRoute(route.address, route.prefixLength)
+        }
+
+        // CRITICAL Loop Prevention #2 + Split Tunneling
+        val ownPackage = applicationContext.packageName
+        when (settings.splitTunnelMode) {
+            SplitTunnelMode.BLACKLIST -> {
+                runCatching { builder.addDisallowedApplication(ownPackage) }
+                for (pkg in settings.androidSplitTunnelApps) {
+                    if (pkg.isNotBlank() && pkg != ownPackage) {
+                        runCatching { builder.addDisallowedApplication(pkg) }
+                    }
+                }
+            }
+            SplitTunnelMode.WHITELIST -> {
+                val allowed = settings.androidSplitTunnelApps
+                    .filter { it.isNotBlank() && it != ownPackage }
+                if (allowed.isEmpty()) {
+                    // Fallback to excluding only self if whitelist is empty so Builder stays valid
+                    runCatching { builder.addDisallowedApplication(ownPackage) }
+                } else {
+                    for (pkg in allowed) {
+                        runCatching { builder.addAllowedApplication(pkg) }
+                    }
+                }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
+
+        return builder.establish()
+    }
+
+    private fun startTrafficMonitor(
+        proxy: ProxyServer,
+        isRussian: Boolean,
+        useDeviceStats: Boolean
+    ) {
+        statsJob?.cancel()
+        statsJob = serviceScope.launch {
+            var baseRx = if (useDeviceStats) TrafficStats.getTotalRxBytes().coerceAtLeast(0L) else 0L
+            var baseTx = if (useDeviceStats) TrafficStats.getTotalTxBytes().coerceAtLeast(0L) else 0L
+            var prevRx = 0L
+            var prevTx = 0L
+
+            while (isActive && TunnelRuntimeState.status.value == TunnelStatus.CONNECTED) {
+                delay(1000L)
+                val currentTotalRx: Long
+                val currentTotalTx: Long
+                val engine = kotlinTunEngine
+                if (engine != null && !useDeviceStats) {
+                    currentTotalRx = engine.getTotalRxBytes()
+                    currentTotalTx = engine.getTotalTxBytes()
+                } else {
+                    val nowRx = TrafficStats.getTotalRxBytes().coerceAtLeast(baseRx)
+                    val nowTx = TrafficStats.getTotalTxBytes().coerceAtLeast(baseTx)
+                    currentTotalRx = (nowRx - baseRx).coerceAtLeast(0L)
+                    currentTotalTx = (nowTx - baseTx).coerceAtLeast(0L)
+                }
+
+                val rxSpeed = (currentTotalRx - prevRx).coerceAtLeast(0L)
+                val txSpeed = (currentTotalTx - prevTx).coerceAtLeast(0L)
+                prevRx = currentTotalRx
+                prevTx = currentTotalTx
+
+                TunnelRuntimeState.updateTraffic(
+                    rxSpeedBps = rxSpeed,
+                    txSpeedBps = txSpeed,
+                    totalRxBytes = currentTotalRx,
+                    totalTxBytes = currentTotalTx
+                )
+
+                val downText = LogFormatter.formatSpeed(rxSpeed, isRussian)
+                val upText = LogFormatter.formatSpeed(txSpeed, isRussian)
+                val totalText = LogFormatter.formatBytes(currentTotalRx + currentTotalTx, isRussian)
+                val title = if (isRussian) {
+                    "Подключено: ${proxy.name}"
+                } else {
+                    "Connected: ${proxy.name}"
+                }
+                val content = "↓ $downText  ↑ $upText  •  $totalText"
+                updateNotification(buildNotification(title, content, isRussian))
+            }
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        unregisterNetworkCallback()
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                setUnderlyingNetworks(arrayOf(network))
+                val caps = cm.getNetworkCapabilities(network)
+                val transport = when {
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "Wi-Fi"
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "Cellular"
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "Ethernet"
+                    else -> "Network"
+                }
+                TunnelRuntimeState.appendLog("INFO", "Underlying network switched: $transport")
+            }
+
+            override fun onLost(network: Network) {
+                setUnderlyingNetworks(null)
+                TunnelRuntimeState.appendLog("WARN", "Underlying network lost, awaiting reconnect")
+            }
+        }
+        runCatching {
+            cm.registerNetworkCallback(request, cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
+    }
+
+    private fun tearDownEnginesOnly() {
+        statsJob?.cancel()
+        statsJob = null
+        unregisterNetworkCallback()
+        singBoxBridge?.stop()
+        singBoxBridge = null
+        kotlinTunEngine?.stop()
+        kotlinTunEngine = null
+        runCatching { tunInterface?.close() }
+        tunInterface = null
+    }
+
+    private fun stopTunnel(clearError: Boolean) {
+        startJob?.cancel()
+        startJob = null
+        tearDownEnginesOnly()
+        if (clearError || TunnelRuntimeState.status.value != TunnelStatus.ERROR) {
+            TunnelRuntimeState.setStatus(TunnelStatus.DISCONNECTED, error = null)
+        }
+        TunnelRuntimeState.appendLog("INFO", "Tunnel disconnected")
+        stopForegroundCompat()
+        requestTileSync()
+        stopSelf()
+    }
+
+    private fun ensureNotificationChannel() {
+        if (isChannelCreated) return
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.vpn_notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.vpn_notification_channel_desc)
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(channel)
+        isChannelCreated = true
+    }
+
+    private fun buildNotification(title: String, content: String, isRussian: Boolean): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            1,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val stopIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, ProxyVpnService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val disconnectLabel = if (isRussian) "Отключить" else "Disconnect"
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_vpn_notification)
+            .setContentTitle(title)
+            .setContentText(content)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openIntent)
+            .addAction(0, disconnectLabel, stopIntent)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+    }
+
+    private fun startForegroundWithNotification(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun updateNotification(notification: Notification) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        nm.notify(NOTIFICATION_ID, notification)
+    }
+
+    private fun stopForegroundCompat() {
+        runCatching {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+    }
+
+    private fun requestTileSync() {
+        runCatching {
+            TileService.requestListeningState(
+                applicationContext,
+                ComponentName(applicationContext, ProxyTileService::class.java)
+            )
+        }
+    }
+
+    companion object {
+        const val ACTION_START = "com.example.vpn.ACTION_START"
+        const val ACTION_STOP = "com.example.vpn.ACTION_STOP"
+        const val ACTION_RESTART = "com.example.vpn.ACTION_RESTART"
+
+        private const val CHANNEL_ID = "proxytunnel_vpn_status"
+        private const val NOTIFICATION_ID = 1042
+
+        @Volatile
+        private var isChannelCreated = false
+
+        fun startService(context: Context) {
+            val intent = Intent(context, ProxyVpnService::class.java).setAction(ACTION_START)
+            context.startForegroundService(intent)
+        }
+
+        fun stopService(context: Context) {
+            val intent = Intent(context, ProxyVpnService::class.java).setAction(ACTION_STOP)
+            context.startService(intent)
+        }
+
+        fun restartService(context: Context) {
+            val intent = Intent(context, ProxyVpnService::class.java).setAction(ACTION_RESTART)
+            context.startForegroundService(intent)
+        }
+    }
+}

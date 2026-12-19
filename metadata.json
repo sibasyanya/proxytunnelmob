@@ -1,0 +1,6 @@
+{
+  "name": "ProxyTunnel",
+  "description": "Native Android SOCKS5 and HTTP CONNECT proxy tunnel client with sing-box v1.12+ config, visual split tunneling, and desktop JSON sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
