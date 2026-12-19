@@ -4,6 +4,7 @@ import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import com.example.core.ProxySocketConnector
 import com.example.core.SingBoxConfigGenerator
+import com.example.core.TlsFragmenter
 import com.example.model.ProxyProtocol
 import com.example.model.ProxyServer
 import com.example.model.TunnelSettings
@@ -17,6 +18,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.FileInputStream
@@ -659,10 +662,39 @@ class KotlinTunEngine(
             val outStream = socket.getOutputStream()
             writerJob = scope.launch {
                 try {
+                    var firstClientChunk = true
                     for (chunk in session.txChannel) {
                         if (session.closed.get()) break
-                        outStream.write(chunk)
-                        outStream.flush()
+                        if (firstClientChunk && settings.tlsFragment && TlsFragmenter.isTlsHandshakePrefix(chunk)) {
+                            firstClientChunk = false
+                            val expectedTotal = TlsFragmenter.expectedFirstRecordTotalLength(chunk)
+                            val payloadToFragment = if (expectedTotal > chunk.size && expectedTotal <= 8192) {
+                                val acc = ByteArrayOutputStream(expectedTotal)
+                                acc.write(chunk)
+                                while (acc.size() < expectedTotal && !session.closed.get()) {
+                                    val next = withTimeoutOrNull(60L) {
+                                        session.txChannel.receiveCatching().getOrNull()
+                                    } ?: break
+                                    acc.write(next)
+                                }
+                                acc.toByteArray()
+                            } else {
+                                chunk
+                            }
+                            val fragments = TlsFragmenter.fragmentClientHello(payloadToFragment)
+                            for (i in fragments.indices) {
+                                if (session.closed.get()) break
+                                outStream.write(fragments[i])
+                                outStream.flush()
+                                if (i < fragments.lastIndex) {
+                                    delay(3L)
+                                }
+                            }
+                        } else {
+                            firstClientChunk = false
+                            outStream.write(chunk)
+                            outStream.flush()
+                        }
                         session.lastActivityMs = System.currentTimeMillis()
                     }
                 } catch (_: Exception) {

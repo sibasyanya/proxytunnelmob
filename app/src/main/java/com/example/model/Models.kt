@@ -7,7 +7,8 @@ data class StableList<out T>(val items: List<T> = emptyList()) : List<T> by item
 
 enum class ProxyProtocol(val wireValue: String, val displayLabel: String) {
     SOCKS5("socks5", "SOCKS5"),
-    HTTP("http", "HTTP CONNECT");
+    HTTP("http", "HTTP CONNECT"),
+    VLESS("vless", "VLESS Reality");
 
     companion object {
         fun fromWire(value: String?): ProxyProtocol =
@@ -104,12 +105,25 @@ data class ProxyServer(
     val port: Int = 1080,
     val username: String = "",
     val password: String = "",
+    val vlessUuid: String = "",
+    val vlessFlow: String = "xtls-rprx-vision",
+    val vlessSecurity: String = "reality",
+    val realityPublicKey: String = "",
+    val realityShortId: String = "",
+    val realityServerName: String = "",
+    val realityFingerprint: String = "chrome",
+    val vlessTransport: String = "tcp",
+    val vlessPath: String = "",
+    val vlessHost: String = "",
     val lastLatencyMs: Int? = null,
     val lastError: String? = null,
     val sortOrder: Int = 0
 ) {
+    val isVless: Boolean
+        get() = protocol == ProxyProtocol.VLESS
+
     val hasAuth: Boolean
-        get() = username.isNotBlank() || password.isNotBlank()
+        get() = if (isVless) vlessUuid.isNotBlank() else (username.isNotBlank() || password.isNotBlank())
 
     val endpointLabel: String
         get() = "$host:$port"
@@ -131,6 +145,7 @@ data class TunnelSettings(
     val mtu: Int = 1400,
     val ipv6Block: Boolean = true,
     val quicBlock: Boolean = true,
+    val tlsFragment: Boolean = false,
     val bypassLan: Boolean = true,
     val autoStartOnBoot: Boolean = false,
     val splitTunnelMode: SplitTunnelMode = SplitTunnelMode.BLACKLIST,

@@ -55,6 +55,9 @@ object ProxySocketConnector {
                     targetHost = targetHost,
                     targetPort = targetPort
                 )
+                ProxyProtocol.VLESS -> throw UnsupportedOperationException(
+                    "VLESS Reality connections are handled by sing-box libbox core"
+                )
             }
             return socket
         } catch (e: Exception) {

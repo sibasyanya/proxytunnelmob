@@ -31,6 +31,7 @@ class SettingsRepository(private val context: Context) {
         val MTU = intPreferencesKey("mtu")
         val IPV6_BLOCK = booleanPreferencesKey("ipv6_block")
         val QUIC_BLOCK = booleanPreferencesKey("quic_block")
+        val TLS_FRAGMENT = booleanPreferencesKey("tls_fragment")
         val BYPASS_LAN = booleanPreferencesKey("bypass_lan")
         val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
         val SPLIT_TUNNEL_MODE = stringPreferencesKey("split_tunnel_mode")
@@ -54,6 +55,7 @@ class SettingsRepository(private val context: Context) {
             mtu = (prefs[Keys.MTU] ?: 1400).coerceIn(1280, 1500),
             ipv6Block = prefs[Keys.IPV6_BLOCK] ?: true,
             quicBlock = prefs[Keys.QUIC_BLOCK] ?: true,
+            tlsFragment = prefs[Keys.TLS_FRAGMENT] ?: false,
             bypassLan = prefs[Keys.BYPASS_LAN] ?: true,
             autoStartOnBoot = prefs[Keys.AUTO_START_ON_BOOT] ?: false,
             splitTunnelMode = SplitTunnelMode.fromWire(prefs[Keys.SPLIT_TUNNEL_MODE]),
@@ -88,6 +90,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setQuicBlock(enabled: Boolean) {
         context.tunnelDataStore.edit { it[Keys.QUIC_BLOCK] = enabled }
+    }
+
+    suspend fun setTlsFragment(enabled: Boolean) {
+        context.tunnelDataStore.edit { it[Keys.TLS_FRAGMENT] = enabled }
     }
 
     suspend fun setBypassLan(enabled: Boolean) {
@@ -131,6 +137,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.MTU] = imported.mtu.coerceIn(1280, 1500)
             prefs[Keys.IPV6_BLOCK] = imported.ipv6Block
             prefs[Keys.QUIC_BLOCK] = imported.quicBlock
+            prefs[Keys.TLS_FRAGMENT] = imported.tlsFragment
             prefs[Keys.BYPASS_LAN] = imported.bypassLan
             prefs[Keys.AUTO_START_ON_BOOT] = imported.autoStartOnBoot
             prefs[Keys.SPLIT_TUNNEL_MODE] = imported.splitTunnelMode.wireValue

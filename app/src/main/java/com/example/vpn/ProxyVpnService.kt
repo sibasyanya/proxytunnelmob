@@ -29,6 +29,7 @@ import com.example.data.ProxyTunnelDatabase
 import com.example.data.ProxyValidator
 import com.example.data.SettingsRepository
 import com.example.model.AppLanguage
+import com.example.model.ProxyProtocol
 import com.example.model.ProxyServer
 import com.example.model.SplitTunnelMode
 import com.example.model.TunnelSettings
@@ -107,7 +108,9 @@ class ProxyVpnService : VpnService() {
         val domainRules = proxyRepo.getAllDomainRulesOnce()
         val isRussian = settings.language == AppLanguage.RU
 
-        TunnelRuntimeState.registerSensitivePasswords(allProxies.map { it.password })
+        TunnelRuntimeState.registerSensitivePasswords(
+            allProxies.flatMap { listOf(it.password, it.vlessUuid, it.realityPublicKey) }
+        )
 
         val proxy = allProxies.firstOrNull { it.id == settings.activeProxyId } ?: allProxies.firstOrNull()
         if (proxy == null) {
@@ -180,7 +183,11 @@ class ProxyVpnService : VpnService() {
             }
         )
 
-        val startedWithLibbox = if (bridge.isAvailable()) {
+        // For SOCKS5/HTTP with TLS fragmentation enabled, use the built-in TUN engine so
+        // inner TLS ClientHello records are split right across the SNI AFTER the SOCKS5/HTTP handshake.
+        val preferKotlinForSocksTlsFragment = settings.tlsFragment && proxy.protocol != ProxyProtocol.VLESS
+
+        val startedWithLibbox = if (!preferKotlinForSocksTlsFragment && bridge.isAvailable()) {
             TunnelRuntimeState.appendLog("INFO", "Initializing sing-box v1.12+ native libbox core")
             val ok = bridge.start(singBoxJson)
             if (ok) {
@@ -189,6 +196,21 @@ class ProxyVpnService : VpnService() {
             ok
         } else {
             false
+        }
+
+        if (!startedWithLibbox && proxy.protocol == ProxyProtocol.VLESS) {
+            val err = if (isRussian) {
+                "Для VLESS Reality требуется нативное ядро sing-box (libbox.aar) из GitHub-сборки"
+            } else {
+                "VLESS Reality requires the native sing-box core (libbox.aar) from GitHub Releases"
+            }
+            TunnelRuntimeState.appendLog("ERROR", err)
+            TunnelRuntimeState.setStatus(TunnelStatus.ERROR, error = err)
+            unregisterNetworkCallback()
+            stopForegroundCompat()
+            requestTileSync()
+            stopSelf()
+            return
         }
 
         val engineLabel = if (startedWithLibbox) {
@@ -214,11 +236,19 @@ class ProxyVpnService : VpnService() {
             )
             kotlinTunEngine = engine
             engine.start()
-            TunnelRuntimeState.appendLog(
-                "INFO",
-                "Started built-in TUN engine (sing-box config ready; bundle app/libs/libbox.aar for native libbox)"
-            )
-            "ProxyTunnel TUN"
+            if (settings.tlsFragment) {
+                TunnelRuntimeState.appendLog(
+                    "INFO",
+                    "Started built-in TUN engine with TLS ClientHello SNI fragmentation"
+                )
+                "ProxyTunnel TUN (TLS-Fragment)"
+            } else {
+                TunnelRuntimeState.appendLog(
+                    "INFO",
+                    "Started built-in TUN engine (sing-box config ready; bundle app/libs/libbox.aar for native libbox)"
+                )
+                "ProxyTunnel TUN"
+            }
         }
 
         TunnelRuntimeState.setStatus(
@@ -230,7 +260,7 @@ class ProxyVpnService : VpnService() {
         )
         TunnelRuntimeState.appendLog(
             "INFO",
-            "Tunnel active ($engineLabel), MTU=${settings.mtu}, BypassLAN=${settings.bypassLan}, IPv6Block=${settings.ipv6Block}"
+            "Tunnel active ($engineLabel), MTU=${settings.mtu}, BypassLAN=${settings.bypassLan}, IPv6Block=${settings.ipv6Block}, TLSFragment=${settings.tlsFragment}"
         )
         requestTileSync()
         startTrafficMonitor(proxy, isRussian, startedWithLibbox)

@@ -45,6 +45,16 @@ object ProxyValidator {
         )
     }
 
+    private val UUID_REGEX = Regex(
+        "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    )
+
+    private val SHORT_ID_REGEX = Regex("^[0-9a-fA-F]{0,16}$")
+
+    fun isValidUuid(uuid: String): Boolean = UUID_REGEX.matches(uuid.trim())
+
+    fun isValidShortId(shortId: String): Boolean = SHORT_ID_REGEX.matches(shortId.trim())
+
     fun isValidCustomDns(input: String): Boolean {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return false

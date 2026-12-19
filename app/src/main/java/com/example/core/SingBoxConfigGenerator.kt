@@ -13,6 +13,8 @@ import com.squareup.moshi.Types
 
 object SingBoxConfigGenerator {
 
+    const val LOCAL_SOCKS_PORT = 10808
+
     private val moshi = Moshi.Builder().build()
     private val mapType = Types.newParameterizedType(
         Map::class.java,
@@ -78,21 +80,20 @@ object SingBoxConfigGenerator {
             "stack" to "gvisor"
         )
 
-        val proxyOutbound = linkedMapOf<String, Any>(
-            "type" to if (proxy.protocol == ProxyProtocol.SOCKS5) "socks" else "http",
-            "tag" to "proxy",
-            "server" to proxy.host.trim(),
-            "server_port" to proxy.port
-        )
-        if (proxy.protocol == ProxyProtocol.SOCKS5) {
-            proxyOutbound["version"] = "5"
+        val inbounds = mutableListOf<Map<String, Any>>(tunInbound)
+        if (proxy.protocol == ProxyProtocol.VLESS) {
+            // Expose local loopback SOCKS5 so the app's ExternalIpChecker can verify the live VPS exit IP
+            inbounds.add(
+                linkedMapOf(
+                    "type" to "socks",
+                    "tag" to "local-socks",
+                    "listen" to "127.0.0.1",
+                    "listen_port" to LOCAL_SOCKS_PORT
+                )
+            )
         }
-        if (proxy.username.isNotBlank()) {
-            proxyOutbound["username"] = proxy.username
-        }
-        if (proxy.password.isNotBlank()) {
-            proxyOutbound["password"] = if (redactPasswords) "***" else proxy.password
-        }
+
+        val proxyOutbound = buildProxyOutbound(proxy, redactPasswords)
 
         val directOutbound = linkedMapOf<String, Any>(
             "type" to "direct",
@@ -119,6 +120,19 @@ object SingBoxConfigGenerator {
                 "action" to "hijack-dns"
             )
         )
+
+        // 3b) Optional TLS ClientHello fragmentation (DPI bypass)
+        if (settings.tlsFragment) {
+            routeRules.add(
+                linkedMapOf(
+                    "protocol" to "tls",
+                    "action" to "route-options",
+                    "tls_fragment" to true,
+                    "tls_record_fragment" to true,
+                    "tls_fragment_fallback_delay" to "500ms"
+                )
+            )
+        }
 
         // 4) Bypass LAN private subnets
         if (settings.bypassLan) {
@@ -217,12 +231,97 @@ object SingBoxConfigGenerator {
                 "timestamp" to true
             ),
             "dns" to dnsConfig,
-            "inbounds" to listOf(tunInbound),
+            "inbounds" to inbounds,
             "outbounds" to listOf(proxyOutbound, directOutbound),
             "route" to routeConfig
         )
 
         return mapAdapter.toJson(root)
+    }
+
+    private fun buildProxyOutbound(proxy: ProxyServer, redactPasswords: Boolean): Map<String, Any> {
+        if (proxy.protocol == ProxyProtocol.VLESS) {
+            val outbound = linkedMapOf<String, Any>(
+                "type" to "vless",
+                "tag" to "proxy",
+                "server" to proxy.host.trim(),
+                "server_port" to proxy.port,
+                "uuid" to if (redactPasswords) "***" else proxy.vlessUuid.trim(),
+                "packet_encoding" to "xudp"
+            )
+
+            val transportType = proxy.vlessTransport.trim().lowercase().ifBlank { "tcp" }
+            if (transportType == "tcp" && proxy.vlessFlow.isNotBlank()) {
+                outbound["flow"] = proxy.vlessFlow.trim()
+            }
+
+            val security = proxy.vlessSecurity.trim().lowercase().ifBlank { "reality" }
+            if (security == "reality" || security == "tls") {
+                val tls = linkedMapOf<String, Any>(
+                    "enabled" to true,
+                    "server_name" to proxy.realityServerName.trim().ifBlank { proxy.host.trim() },
+                    "utls" to linkedMapOf(
+                        "enabled" to true,
+                        "fingerprint" to proxy.realityFingerprint.trim().ifBlank { "chrome" }
+                    )
+                )
+                if (security == "reality") {
+                    tls["reality"] = linkedMapOf(
+                        "enabled" to true,
+                        "public_key" to if (redactPasswords) "***" else proxy.realityPublicKey.trim(),
+                        "short_id" to proxy.realityShortId.trim()
+                    )
+                }
+                outbound["tls"] = tls
+            }
+
+            when (transportType) {
+                "ws" -> {
+                    val ws = linkedMapOf<String, Any>(
+                        "type" to "ws",
+                        "path" to proxy.vlessPath.trim().ifBlank { "/" }
+                    )
+                    if (proxy.vlessHost.isNotBlank()) {
+                        ws["headers"] = linkedMapOf("Host" to proxy.vlessHost.trim())
+                    }
+                    outbound["transport"] = ws
+                }
+                "grpc" -> {
+                    outbound["transport"] = linkedMapOf(
+                        "type" to "grpc",
+                        "service_name" to proxy.vlessPath.trim()
+                    )
+                }
+                "httpupgrade" -> {
+                    val hu = linkedMapOf<String, Any>(
+                        "type" to "httpupgrade",
+                        "path" to proxy.vlessPath.trim().ifBlank { "/" }
+                    )
+                    if (proxy.vlessHost.isNotBlank()) {
+                        hu["host"] = proxy.vlessHost.trim()
+                    }
+                    outbound["transport"] = hu
+                }
+            }
+            return outbound
+        }
+
+        val proxyOutbound = linkedMapOf<String, Any>(
+            "type" to if (proxy.protocol == ProxyProtocol.SOCKS5) "socks" else "http",
+            "tag" to "proxy",
+            "server" to proxy.host.trim(),
+            "server_port" to proxy.port
+        )
+        if (proxy.protocol == ProxyProtocol.SOCKS5) {
+            proxyOutbound["version"] = "5"
+        }
+        if (proxy.username.isNotBlank()) {
+            proxyOutbound["username"] = proxy.username
+        }
+        if (proxy.password.isNotBlank()) {
+            proxyOutbound["password"] = if (redactPasswords) "***" else proxy.password
+        }
+        return proxyOutbound
     }
 
     private fun buildRemoteDnsServer(settings: TunnelSettings): Map<String, Any> {

@@ -1,6 +1,7 @@
 package com.example.core
 
 import com.example.model.ExternalIpInfo
+import com.example.model.ProxyProtocol
 import com.example.model.ProxyServer
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
@@ -78,7 +79,18 @@ object ExternalIpChecker {
             .retryOnConnectionFailure(false)
 
         if (viaProxy != null) {
-            builder.socketFactory(ProxyBackedSocketFactory(viaProxy))
+            val effectiveProxy = if (viaProxy.protocol == ProxyProtocol.VLESS) {
+                ProxyServer(
+                    id = "local-vless-loopback",
+                    name = "local-socks",
+                    protocol = ProxyProtocol.SOCKS5,
+                    host = "127.0.0.1",
+                    port = SingBoxConfigGenerator.LOCAL_SOCKS_PORT
+                )
+            } else {
+                viaProxy
+            }
+            builder.socketFactory(ProxyBackedSocketFactory(effectiveProxy))
         }
         return builder.build()
     }

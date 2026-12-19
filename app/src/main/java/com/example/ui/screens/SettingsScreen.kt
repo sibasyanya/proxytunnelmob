@@ -293,6 +293,14 @@ fun SettingsTabContent(
                     )
 
                     SettingToggleRow(
+                        title = strings.tlsFragmentTitle,
+                        checked = settings.tlsFragment,
+                        onCheckedChange = viewModel::setTlsFragment,
+                        onHelpClick = { onShowHelp(strings.helpTlsFragment) },
+                        testTag = "switch_tls_fragment"
+                    )
+
+                    SettingToggleRow(
                         title = strings.autoStartTitle,
                         checked = settings.autoStartOnBoot,
                         onCheckedChange = viewModel::setAutoStartOnBoot,

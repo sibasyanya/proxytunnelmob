@@ -26,6 +26,7 @@ data class DesktopBackupSettings(
     val mtu: Int? = null,
     val ipv6Block: Boolean? = null,
     val quicBlock: Boolean? = null,
+    val tlsFragment: Boolean? = null,
     val bypassLan: Boolean? = null,
     val autoStartOnBoot: Boolean? = null,
     val splitTunnelMode: String? = null,
@@ -41,7 +42,17 @@ data class DesktopBackupProxy(
     val host: String? = null,
     val port: Int? = null,
     val username: String? = null,
-    val password: String? = null
+    val password: String? = null,
+    val vlessUuid: String? = null,
+    val vlessFlow: String? = null,
+    val vlessSecurity: String? = null,
+    val realityPublicKey: String? = null,
+    val realityShortId: String? = null,
+    val realityServerName: String? = null,
+    val realityFingerprint: String? = null,
+    val vlessTransport: String? = null,
+    val vlessPath: String? = null,
+    val vlessHost: String? = null
 )
 
 data class ImportedBackupResult(
@@ -72,6 +83,7 @@ object DesktopBackupCodec {
                 mtu = settings.mtu.coerceIn(1280, 1500),
                 ipv6Block = settings.ipv6Block,
                 quicBlock = settings.quicBlock,
+                tlsFragment = settings.tlsFragment,
                 bypassLan = settings.bypassLan,
                 autoStartOnBoot = settings.autoStartOnBoot,
                 splitTunnelMode = settings.splitTunnelMode.wireValue,
@@ -86,7 +98,17 @@ object DesktopBackupCodec {
                     host = proxy.host,
                     port = proxy.port,
                     username = proxy.username.ifBlank { null },
-                    password = proxy.password.ifBlank { null }
+                    password = proxy.password.ifBlank { null },
+                    vlessUuid = if (proxy.isVless) proxy.vlessUuid.ifBlank { null } else null,
+                    vlessFlow = if (proxy.isVless) proxy.vlessFlow.ifBlank { null } else null,
+                    vlessSecurity = if (proxy.isVless) proxy.vlessSecurity.ifBlank { null } else null,
+                    realityPublicKey = if (proxy.isVless) proxy.realityPublicKey.ifBlank { null } else null,
+                    realityShortId = if (proxy.isVless) proxy.realityShortId.ifBlank { null } else null,
+                    realityServerName = if (proxy.isVless) proxy.realityServerName.ifBlank { null } else null,
+                    realityFingerprint = if (proxy.isVless) proxy.realityFingerprint.ifBlank { null } else null,
+                    vlessTransport = if (proxy.isVless) proxy.vlessTransport.ifBlank { null } else null,
+                    vlessPath = if (proxy.isVless) proxy.vlessPath.ifBlank { null } else null,
+                    vlessHost = if (proxy.isVless) proxy.vlessHost.ifBlank { null } else null
                 )
             }
         )
@@ -133,6 +155,16 @@ object DesktopBackupCodec {
                         port = port,
                         username = raw.username?.trim().orEmpty(),
                         password = raw.password.orEmpty(),
+                        vlessUuid = raw.vlessUuid?.trim().orEmpty(),
+                        vlessFlow = raw.vlessFlow?.trim() ?: "xtls-rprx-vision",
+                        vlessSecurity = raw.vlessSecurity?.trim()?.ifBlank { "reality" } ?: "reality",
+                        realityPublicKey = raw.realityPublicKey?.trim().orEmpty(),
+                        realityShortId = raw.realityShortId?.trim().orEmpty(),
+                        realityServerName = raw.realityServerName?.trim().orEmpty(),
+                        realityFingerprint = raw.realityFingerprint?.trim()?.ifBlank { "chrome" } ?: "chrome",
+                        vlessTransport = raw.vlessTransport?.trim()?.ifBlank { "tcp" } ?: "tcp",
+                        vlessPath = raw.vlessPath?.trim().orEmpty(),
+                        vlessHost = raw.vlessHost?.trim().orEmpty(),
                         sortOrder = idx
                     )
                 )
@@ -155,6 +187,7 @@ object DesktopBackupCodec {
             mtu = incomingSettings?.mtu?.coerceIn(1280, 1500) ?: currentSettings.mtu,
             ipv6Block = incomingSettings?.ipv6Block ?: currentSettings.ipv6Block,
             quicBlock = incomingSettings?.quicBlock ?: currentSettings.quicBlock,
+            tlsFragment = incomingSettings?.tlsFragment ?: currentSettings.tlsFragment,
             bypassLan = incomingSettings?.bypassLan ?: currentSettings.bypassLan,
             autoStartOnBoot = incomingSettings?.autoStartOnBoot ?: currentSettings.autoStartOnBoot,
             splitTunnelMode = incomingSettings?.splitTunnelMode?.let { SplitTunnelMode.fromWire(it) }

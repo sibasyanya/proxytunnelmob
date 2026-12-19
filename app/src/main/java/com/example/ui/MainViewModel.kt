@@ -152,10 +152,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
     init {
-        // Sync sensitive passwords to log redactor
+        // Sync sensitive secrets to log redactor
         viewModelScope.launch {
             proxies.collect { list ->
-                TunnelRuntimeState.registerSensitivePasswords(list.map { it.password })
+                TunnelRuntimeState.registerSensitivePasswords(
+                    list.flatMap { listOf(it.password, it.vlessUuid, it.realityPublicKey) }
+                )
             }
         }
         // Cleanup stale cached APKs and run periodic background update check (max once every 6 hours)
@@ -206,7 +208,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         host: String,
         port: Int,
         username: String,
-        password: String
+        password: String,
+        vlessUuid: String = "",
+        vlessFlow: String = "xtls-rprx-vision",
+        vlessSecurity: String = "reality",
+        realityPublicKey: String = "",
+        realityShortId: String = "",
+        realityServerName: String = "",
+        realityFingerprint: String = "chrome",
+        vlessTransport: String = "tcp",
+        vlessPath: String = "",
+        vlessHost: String = ""
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             val id = existingId ?: UUID.randomUUID().toString()
@@ -221,6 +233,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 port = port,
                 username = username.trim(),
                 password = password,
+                vlessUuid = vlessUuid.trim(),
+                vlessFlow = vlessFlow.trim(),
+                vlessSecurity = vlessSecurity.trim().ifBlank { "reality" },
+                realityPublicKey = realityPublicKey.trim(),
+                realityShortId = realityShortId.trim(),
+                realityServerName = realityServerName.trim(),
+                realityFingerprint = realityFingerprint.trim().ifBlank { "chrome" },
+                vlessTransport = vlessTransport.trim().ifBlank { "tcp" },
+                vlessPath = vlessPath.trim(),
+                vlessHost = vlessHost.trim(),
                 lastLatencyMs = existing?.lastLatencyMs,
                 lastError = existing?.lastError,
                 sortOrder = existing?.sortOrder ?: 0
@@ -451,6 +473,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setQuicBlock(enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) { settingsRepo.setQuicBlock(enabled) }
+    }
+
+    fun setTlsFragment(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) { settingsRepo.setTlsFragment(enabled) }
     }
 
     fun setAutoStartOnBoot(enabled: Boolean) {

@@ -127,6 +127,7 @@ object TunnelRuntimeState {
         h = 31 * h + settings.bypassLan.hashCode()
         h = 31 * h + settings.ipv6Block.hashCode()
         h = 31 * h + settings.quicBlock.hashCode()
+        h = 31 * h + settings.tlsFragment.hashCode()
         h = 31 * h + settings.dnsProvider.hashCode()
         h = 31 * h + settings.customDns.hashCode()
         h = 31 * h + settings.mtu.hashCode()

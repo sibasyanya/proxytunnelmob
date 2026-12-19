@@ -134,4 +134,65 @@ class SingBoxConfigGeneratorTest {
         assertTrue(rules.any { it["protocol"] == "quic" && it["action"] == "reject" })
         assertTrue(rules.any { it["network"] == "udp" && it["port"] == null && it["action"] == "reject" })
     }
+
+    @Suppress("UNCHECKED_CAST")
+    @Test
+    fun generatesValidVlessRealityOutboundAndTlsFragmentRule() {
+        val vlessProxy = ProxyServer(
+            id = "v1",
+            name = "FI VPS",
+            protocol = ProxyProtocol.VLESS,
+            host = "198.51.100.77",
+            port = 443,
+            vlessUuid = "b831381d-6324-4d53-ad4f-8cda48b30811",
+            vlessFlow = "xtls-rprx-vision",
+            vlessSecurity = "reality",
+            realityPublicKey = "SecretRealityPublicKeyValue123456",
+            realityShortId = "a1b2c3d4",
+            realityServerName = "www.microsoft.com",
+            realityFingerprint = "chrome"
+        )
+        val settings = TunnelSettings(
+            tlsFragment = true,
+            ipv6Block = true,
+            quicBlock = false
+        )
+
+        val rawJson = SingBoxConfigGenerator.generate(vlessProxy, settings, redactPasswords = false)
+        val root = adapter.fromJson(rawJson)!!
+
+        val inbounds = root["inbounds"] as List<Map<String, Any>>
+        assertTrue(inbounds.any { it["tag"] == "local-socks" && it["listen"] == "127.0.0.1" })
+
+        val outbounds = root["outbounds"] as List<Map<String, Any>>
+        val proxyOut = outbounds.first { it["tag"] == "proxy" }
+        assertEquals("vless", proxyOut["type"])
+        assertEquals("b831381d-6324-4d53-ad4f-8cda48b30811", proxyOut["uuid"])
+        assertEquals("xtls-rprx-vision", proxyOut["flow"])
+        assertEquals("xudp", proxyOut["packet_encoding"])
+
+        val tls = proxyOut["tls"] as Map<String, Any>
+        assertEquals(true, tls["enabled"])
+        assertEquals("www.microsoft.com", tls["server_name"])
+        val reality = tls["reality"] as Map<String, Any>
+        assertEquals(true, reality["enabled"])
+        assertEquals("SecretRealityPublicKeyValue123456", reality["public_key"])
+        assertEquals("a1b2c3d4", reality["short_id"])
+
+        val route = root["route"] as Map<String, Any>
+        val rules = route["rules"] as List<Map<String, Any>>
+        assertTrue(
+            rules.any {
+                it["protocol"] == "tls" &&
+                    it["action"] == "route-options" &&
+                    it["tls_fragment"] == true &&
+                    it["tls_record_fragment"] == true
+            }
+        )
+
+        // Verify redaction hides UUID and Reality public key
+        val redacted = SingBoxConfigGenerator.generate(vlessProxy, settings, redactPasswords = true)
+        assertFalse(redacted.contains("b831381d-6324-4d53-ad4f-8cda48b30811"))
+        assertFalse(redacted.contains("SecretRealityPublicKeyValue123456"))
+    }
 }
