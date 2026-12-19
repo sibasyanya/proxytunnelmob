@@ -17,12 +17,14 @@ import java.util.concurrent.atomic.AtomicLong
 
 object TunnelRuntimeState {
 
-    private const val MAX_LOG_ENTRIES = 500
+    private const val MAX_LOG_ENTRIES = 250
     private const val MAX_HISTORY_POINTS = 20
     private val TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm:ss")
 
     private val logIdGen = AtomicLong(1L)
     private val knownPasswords = CopyOnWriteArraySet<String>()
+    private val logLock = Any()
+    private val logRing = ArrayDeque<LogEntry>(MAX_LOG_ENTRIES + 1)
 
     private val _status = MutableStateFlow(TunnelStatus.DISCONNECTED)
     val status: StateFlow<TunnelStatus> = _status.asStateFlow()
@@ -44,6 +46,13 @@ object TunnelRuntimeState {
 
     private val _logs = MutableStateFlow<List<LogEntry>>(emptyList())
     val logs: StateFlow<List<LogEntry>> = _logs.asStateFlow()
+
+    private val _isUiVisible = MutableStateFlow(false)
+    val isUiVisible: StateFlow<Boolean> = _isUiVisible.asStateFlow()
+
+    fun setUiVisible(visible: Boolean) {
+        _isUiVisible.value = visible
+    }
 
     fun registerSensitivePasswords(passwords: Collection<String>) {
         knownPasswords.clear()
@@ -101,16 +110,20 @@ object TunnelRuntimeState {
             level = level.uppercase(),
             message = sanitized
         )
-        val current = _logs.value
-        val updated = if (current.size >= MAX_LOG_ENTRIES) {
-            current.drop(current.size - MAX_LOG_ENTRIES + 1) + entry
-        } else {
-            current + entry
+        val snapshot = synchronized(logLock) {
+            if (logRing.size >= MAX_LOG_ENTRIES) {
+                logRing.removeFirst()
+            }
+            logRing.addLast(entry)
+            logRing.toList()
         }
-        _logs.value = updated
+        _logs.value = snapshot
     }
 
     fun clearLogs() {
+        synchronized(logLock) {
+            logRing.clear()
+        }
         _logs.value = emptyList()
     }
 

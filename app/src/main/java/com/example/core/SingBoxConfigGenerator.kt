@@ -227,7 +227,7 @@ object SingBoxConfigGenerator {
 
         val root = linkedMapOf<String, Any>(
             "log" to linkedMapOf(
-                "level" to "info",
+                "level" to "warn",
                 "timestamp" to true
             ),
             "dns" to dnsConfig,

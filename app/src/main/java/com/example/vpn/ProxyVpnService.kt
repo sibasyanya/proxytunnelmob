@@ -4,9 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -16,6 +18,7 @@ import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.service.quicksettings.TileService
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
@@ -40,8 +43,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class ProxyVpnService : VpnService() {
 
@@ -53,6 +61,11 @@ class ProxyVpnService : VpnService() {
     private var singBoxBridge: SingBoxCoreBridge? = null
     private var kotlinTunEngine: KotlinTunEngine? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var screenReceiver: BroadcastReceiver? = null
+    private val isScreenInteractive = MutableStateFlow(true)
+
+    private lateinit var cachedOpenIntent: PendingIntent
+    private lateinit var cachedStopIntent: PendingIntent
 
     private var activeProxy: ProxyServer? = null
     private var activeSettings: TunnelSettings? = null
@@ -60,6 +73,20 @@ class ProxyVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
+        cachedOpenIntent = PendingIntent.getActivity(
+            this,
+            1,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        cachedStopIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, ProxyVpnService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        isScreenInteractive.value = pm?.isInteractive ?: true
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -169,6 +196,7 @@ class ProxyVpnService : VpnService() {
         )
 
         registerNetworkCallback()
+        registerScreenStateReceiver()
 
         val bridge = SingBoxCoreBridge(
             context = applicationContext,
@@ -334,50 +362,144 @@ class ProxyVpnService : VpnService() {
     ) {
         statsJob?.cancel()
         statsJob = serviceScope.launch {
-            var baseRx = if (useDeviceStats) TrafficStats.getTotalRxBytes().coerceAtLeast(0L) else 0L
-            var baseTx = if (useDeviceStats) TrafficStats.getTotalTxBytes().coerceAtLeast(0L) else 0L
+            val baseRx = if (useDeviceStats) TrafficStats.getTotalRxBytes().coerceAtLeast(0L) else 0L
+            val baseTx = if (useDeviceStats) TrafficStats.getTotalTxBytes().coerceAtLeast(0L) else 0L
             var prevRx = 0L
             var prevTx = 0L
+            var prevSampleTimeMs = System.currentTimeMillis()
+            var lastNotificationContent = ""
+            var lastNotificationUpdateMs = 0L
+            var consecutiveIdleTicks = 0
 
-            while (isActive && TunnelRuntimeState.status.value == TunnelStatus.CONNECTED) {
-                delay(1000L)
-                val currentTotalRx: Long
-                val currentTotalTx: Long
+            val title = if (isRussian) {
+                "Подключено: ${proxy.name}"
+            } else {
+                "Connected: ${proxy.name}"
+            }
+
+            fun readCurrentTotals(): Pair<Long, Long> {
                 val engine = kotlinTunEngine
-                if (engine != null && !useDeviceStats) {
-                    currentTotalRx = engine.getTotalRxBytes()
-                    currentTotalTx = engine.getTotalTxBytes()
+                return if (engine != null && !useDeviceStats) {
+                    engine.getTotalRxBytes() to engine.getTotalTxBytes()
                 } else {
                     val nowRx = TrafficStats.getTotalRxBytes().coerceAtLeast(baseRx)
                     val nowTx = TrafficStats.getTotalTxBytes().coerceAtLeast(baseTx)
-                    currentTotalRx = (nowRx - baseRx).coerceAtLeast(0L)
-                    currentTotalTx = (nowTx - baseTx).coerceAtLeast(0L)
+                    (nowRx - baseRx).coerceAtLeast(0L) to (nowTx - baseTx).coerceAtLeast(0L)
+                }
+            }
+
+            while (isActive && TunnelRuntimeState.status.value == TunnelStatus.CONNECTED) {
+                // Zero-wakeup deep sleep while screen is OFF
+                if (!isScreenInteractive.value) {
+                    val (totRx, totTx) = readCurrentTotals()
+                    val totalText = LogFormatter.formatBytes(totRx + totTx, isRussian)
+                    val sleepContent = "${proxy.endpointLabel}  •  $totalText"
+                    if (sleepContent != lastNotificationContent) {
+                        updateNotification(buildNotification(title, sleepContent, isRussian))
+                        lastNotificationContent = sleepContent
+                    }
+                    // Suspend completely with zero CPU wakeups until screen turns back on
+                    isScreenInteractive.first { it }
+                    val (wakeRx, wakeTx) = readCurrentTotals()
+                    prevRx = wakeRx
+                    prevTx = wakeTx
+                    prevSampleTimeMs = System.currentTimeMillis()
+                    consecutiveIdleTicks = 0
+                    continue
                 }
 
-                val rxSpeed = (currentTotalRx - prevRx).coerceAtLeast(0L)
-                val txSpeed = (currentTotalTx - prevTx).coerceAtLeast(0L)
+                val uiVisible = TunnelRuntimeState.isUiVisible.value
+                val pollIntervalMs = when {
+                    uiVisible -> 1000L
+                    consecutiveIdleTicks >= 2 -> 10_000L
+                    else -> 3_000L
+                }
+
+                // Wait for pollIntervalMs, or wake immediately if screen turns off or UI becomes visible
+                withTimeoutOrNull(pollIntervalMs) {
+                    combine(isScreenInteractive, TunnelRuntimeState.isUiVisible) { screen, ui ->
+                        screen to ui
+                    }.drop(1).first()
+                }
+
+                if (!isActive || TunnelRuntimeState.status.value != TunnelStatus.CONNECTED) break
+                if (!isScreenInteractive.value) continue
+
+                val nowMs = System.currentTimeMillis()
+                val elapsedMs = (nowMs - prevSampleTimeMs).coerceAtLeast(250L)
+                val (currentTotalRx, currentTotalTx) = readCurrentTotals()
+                val rxSpeed = ((currentTotalRx - prevRx).coerceAtLeast(0L) * 1000L) / elapsedMs
+                val txSpeed = ((currentTotalTx - prevTx).coerceAtLeast(0L) * 1000L) / elapsedMs
                 prevRx = currentTotalRx
                 prevTx = currentTotalTx
+                prevSampleTimeMs = nowMs
 
-                TunnelRuntimeState.updateTraffic(
-                    rxSpeedBps = rxSpeed,
-                    txSpeedBps = txSpeed,
-                    totalRxBytes = currentTotalRx,
-                    totalTxBytes = currentTotalTx
-                )
-
-                val downText = LogFormatter.formatSpeed(rxSpeed, isRussian)
-                val upText = LogFormatter.formatSpeed(txSpeed, isRussian)
-                val totalText = LogFormatter.formatBytes(currentTotalRx + currentTotalTx, isRussian)
-                val title = if (isRussian) {
-                    "Подключено: ${proxy.name}"
+                if (rxSpeed == 0L && txSpeed == 0L) {
+                    consecutiveIdleTicks = (consecutiveIdleTicks + 1).coerceAtMost(10)
                 } else {
-                    "Connected: ${proxy.name}"
+                    consecutiveIdleTicks = 0
                 }
-                val content = "↓ $downText  ↑ $upText  •  $totalText"
-                updateNotification(buildNotification(title, content, isRussian))
+
+                // Update live chart StateFlow when UI is visible (or once on speed transition)
+                if (TunnelRuntimeState.isUiVisible.value || consecutiveIdleTicks <= 1) {
+                    TunnelRuntimeState.updateTraffic(
+                        rxSpeedBps = rxSpeed,
+                        txSpeedBps = txSpeed,
+                        totalRxBytes = currentTotalRx,
+                        totalTxBytes = currentTotalTx
+                    )
+                }
+
+                // Throttle NotificationManager Binder IPC: at most once every 3s, and skip if unchanged
+                if (nowMs - lastNotificationUpdateMs >= 2900L) {
+                    val totalText = LogFormatter.formatBytes(currentTotalRx + currentTotalTx, isRussian)
+                    val content = if (rxSpeed == 0L && txSpeed == 0L) {
+                        "${proxy.endpointLabel}  •  $totalText"
+                    } else {
+                        val downText = LogFormatter.formatSpeed(rxSpeed, isRussian)
+                        val upText = LogFormatter.formatSpeed(txSpeed, isRussian)
+                        "↓ $downText  ↑ $upText  •  $totalText"
+                    }
+                    if (content != lastNotificationContent) {
+                        updateNotification(buildNotification(title, content, isRussian))
+                        lastNotificationContent = content
+                        lastNotificationUpdateMs = nowMs
+                    }
+                }
             }
         }
+    }
+
+    private fun registerScreenStateReceiver() {
+        unregisterScreenStateReceiver()
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        isScreenInteractive.value = pm?.isInteractive ?: true
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_ON -> isScreenInteractive.value = true
+                    Intent.ACTION_SCREEN_OFF -> isScreenInteractive.value = false
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(receiver, filter)
+            }
+            screenReceiver = receiver
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        val r = screenReceiver ?: return
+        screenReceiver = null
+        runCatching { unregisterReceiver(r) }
     }
 
     private fun registerNetworkCallback() {
@@ -423,6 +545,7 @@ class ProxyVpnService : VpnService() {
         statsJob?.cancel()
         statsJob = null
         unregisterNetworkCallback()
+        unregisterScreenStateReceiver()
         singBoxBridge?.stop()
         singBoxBridge = null
         kotlinTunEngine?.stop()
@@ -460,20 +583,6 @@ class ProxyVpnService : VpnService() {
     }
 
     private fun buildNotification(title: String, content: String, isRussian: Boolean): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            1,
-            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val stopIntent = PendingIntent.getService(
-            this,
-            2,
-            Intent(this, ProxyVpnService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
         val disconnectLabel = if (isRussian) "Отключить" else "Disconnect"
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_vpn_notification)
@@ -481,8 +590,8 @@ class ProxyVpnService : VpnService() {
             .setContentText(content)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setContentIntent(openIntent)
-            .addAction(0, disconnectLabel, stopIntent)
+            .setContentIntent(cachedOpenIntent)
+            .addAction(0, disconnectLabel, cachedStopIntent)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()

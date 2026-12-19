@@ -82,6 +82,7 @@ import com.example.ui.screens.ProxiesTabContent
 import com.example.ui.screens.SettingsTabContent
 import com.example.ui.theme.ProxyTunnelTheme
 import com.example.vpn.ProxyTileService
+import com.example.vpn.TunnelRuntimeState
 import java.time.LocalDate
 
 private const val ROUTE_HOME = "home"
@@ -118,6 +119,16 @@ class MainActivity : ComponentActivity() {
                 autoConnectOnLaunch = autoConnectFromTile
             )
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        TunnelRuntimeState.setUiVisible(true)
+    }
+
+    override fun onStop() {
+        TunnelRuntimeState.setUiVisible(false)
+        super.onStop()
     }
 }
 

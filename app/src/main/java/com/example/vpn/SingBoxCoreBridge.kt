@@ -35,6 +35,12 @@ class SingBoxCoreBridge(
             val libboxClass = Class.forName("io.nekohasekai.libbox.Libbox")
             val platformInterfaceClass = Class.forName("io.nekohasekai.libbox.PlatformInterface")
 
+            // Enable mobile memory limit for lower Go GC CPU and RAM overhead
+            runCatching {
+                libboxClass.getMethod("setMemoryLimit", Boolean::class.javaPrimitiveType)
+                    .invoke(null, true)
+            }
+
             // Configure working directories if SetupOptions is available (sing-box v1.10+)
             runCatching {
                 val setupOptionsClass = Class.forName("io.nekohasekai.libbox.SetupOptions")

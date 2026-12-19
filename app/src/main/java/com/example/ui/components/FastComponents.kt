@@ -189,6 +189,8 @@ fun ThroughputChart(
             }
         }
         Spacer(modifier = Modifier.height(6.dp))
+        val rxPath = remember { Path() }
+        val txPath = remember { Path() }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -198,13 +200,14 @@ fun ThroughputChart(
                 val width = size.width
                 val height = size.height
                 val gridLines = 3
+                val gridStroke = 1.dp.toPx()
                 for (i in 0..gridLines) {
                     val y = height * (i.toFloat() / gridLines.toFloat())
                     drawLine(
                         color = extended.gridLine,
                         start = Offset(0f, y),
                         end = Offset(width, y),
-                        strokeWidth = 1.dp.toPx()
+                        strokeWidth = gridStroke
                     )
                 }
 
@@ -213,15 +216,17 @@ fun ThroughputChart(
                     val stepX = width / (count - 1).coerceAtLeast(1)
                     val startOffset = (count - points.size).coerceAtLeast(0)
 
-                    val rxPath = Path()
-                    val txPath = Path()
+                    rxPath.reset()
+                    txPath.reset()
+                    val padY = 2.dp.toPx()
+                    val usableHeight = height - 4.dp.toPx()
 
                     points.forEachIndexed { idx, pt ->
                         val x = (startOffset + idx) * stepX
                         val rxNorm = (pt.rxBytesPerSec.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f)
                         val txNorm = (pt.txBytesPerSec.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f)
-                        val yRx = height - (rxNorm * (height - 4.dp.toPx())) - 2.dp.toPx()
-                        val yTx = height - (txNorm * (height - 4.dp.toPx())) - 2.dp.toPx()
+                        val yRx = height - (rxNorm * usableHeight) - padY
+                        val yTx = height - (txNorm * usableHeight) - padY
                         if (idx == 0) {
                             rxPath.moveTo(x, yRx)
                             txPath.moveTo(x, yTx)

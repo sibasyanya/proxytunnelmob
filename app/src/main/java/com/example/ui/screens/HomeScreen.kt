@@ -90,9 +90,7 @@ fun HomeTabContent(
     val status by viewModel.tunnelStatus.collectAsStateWithLifecycle()
     val engineName by viewModel.activeEngineName.collectAsStateWithLifecycle()
     val tunnelError by viewModel.tunnelError.collectAsStateWithLifecycle()
-    val trafficStats by viewModel.trafficStats.collectAsStateWithLifecycle()
     val externalIp by viewModel.externalIp.collectAsStateWithLifecycle()
-    val logs by viewModel.coreLogs.collectAsStateWithLifecycle()
     val pingingIds by viewModel.pingingProxyIds.collectAsStateWithLifecycle()
     val hasPendingChanges by viewModel.hasPendingTunnelChanges.collectAsStateWithLifecycle()
 
@@ -102,7 +100,6 @@ fun HomeTabContent(
     val isPingingActive = activeProxy != null && pingingIds.contains(activeProxy.id)
 
     var proxyMenuExpanded by remember { mutableStateOf(false) }
-    var logExpanded by rememberSaveable { mutableStateOf(false) }
     var showConfigDialog by remember { mutableStateOf(false) }
 
     val statusColor = when (status) {
@@ -367,55 +364,9 @@ fun HomeTabContent(
                 }
             }
 
-            // 2. Speed & Traffic Card + 20s Minimalist Chart
+            // 2. Speed & Traffic Card + 20s Minimalist Chart (isolated recomposition scope)
             item(key = "traffic_card", contentType = "traffic") {
-                val rxSpeedText = remember(trafficStats.rxSpeedBps, strings.isRussian) {
-                    LogFormatter.formatSpeed(trafficStats.rxSpeedBps, strings.isRussian)
-                }
-                val txSpeedText = remember(trafficStats.txSpeedBps, strings.isRussian) {
-                    LogFormatter.formatSpeed(trafficStats.txSpeedBps, strings.isRussian)
-                }
-                val rxTotalText = remember(trafficStats.totalRxBytes, strings.isRussian) {
-                    LogFormatter.formatBytes(trafficStats.totalRxBytes, strings.isRussian)
-                }
-                val txTotalText = remember(trafficStats.totalTxBytes, strings.isRussian) {
-                    LogFormatter.formatBytes(trafficStats.totalTxBytes, strings.isRussian)
-                }
-
-                FastCard {
-                    Text(
-                        text = strings.throughput20s,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        MetricCell(
-                            label = strings.downloadSpeed,
-                            value = rxSpeedText,
-                            subValue = "${strings.sessionReceived}: $rxTotalText",
-                            accentColor = extended.chartDownload,
-                            modifier = Modifier.weight(1f)
-                        )
-                        MetricCell(
-                            label = strings.uploadSpeed,
-                            value = txSpeedText,
-                            subValue = "${strings.sessionSent}: $txTotalText",
-                            accentColor = extended.chartUpload,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    ThroughputChart(
-                        history = trafficStats.history,
-                        isRussian = strings.isRussian,
-                        downloadLabel = strings.downloadSpeed,
-                        uploadLabel = strings.uploadSpeed
-                    )
-                }
+                TrafficStatsCardSection(viewModel = viewModel)
             }
 
             // 3. External IP & Geolocation Card
@@ -513,108 +464,13 @@ fun HomeTabContent(
                 }
             }
 
-            // 4. Collapsible Core Event Log Card (theme-aware Light/Dark!)
+            // 4. Collapsible Core Event Log Card (isolated recomposition scope)
             item(key = "core_log", contentType = "log") {
-                FastCard {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .clickable(role = Role.Button) { logExpanded = !logExpanded }
-                            .testTag("toggle_log_panel"),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "${strings.coreEventLog} (${logs.size})",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Icon(
-                            imageVector = if (logExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    if (logExpanded) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            FastActionButton(
-                                text = strings.singBoxConfig,
-                                icon = Icons.Outlined.Code,
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                                contentColor = MaterialTheme.colorScheme.onSurface,
-                                borderColor = MaterialTheme.colorScheme.outlineVariant,
-                                onClick = { showConfigDialog = true },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("view_singbox_config_button")
-                            )
-                            IconButton(
-                                onClick = onExportLogClick,
-                                modifier = Modifier.testTag("export_log_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Download,
-                                    contentDescription = strings.exportLog,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                            IconButton(
-                                onClick = viewModel::clearLogs,
-                                modifier = Modifier.testTag("clear_log_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.DeleteOutline,
-                                    contentDescription = strings.clearLog,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 120.dp, max = 260.dp)
-                                .clip(LogBoxShape)
-                                .background(extended.logSurface, LogBoxShape)
-                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, LogBoxShape)
-                                .padding(12.dp)
-                        ) {
-                            if (logs.isEmpty()) {
-                                Text(
-                                    text = strings.logEmpty,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = extended.logTimestamp
-                                )
-                            } else {
-                                val scrollState = rememberScrollState()
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .verticalScroll(scrollState),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    logs.takeLast(120).forEach { entry ->
-                                        Text(
-                                            text = "${entry.timestamp} [${entry.level}] ${entry.message}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontFamily = FontFamily.Monospace,
-                                            color = when (entry.level) {
-                                                "ERROR" -> MaterialTheme.colorScheme.error
-                                                "WARN" -> extended.statusWarning
-                                                else -> extended.logText
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                CoreLogCardSection(
+                    viewModel = viewModel,
+                    onShowConfig = { showConfigDialog = true },
+                    onExportLogClick = onExportLogClick
+                )
             }
         }
     }
@@ -673,6 +529,174 @@ fun HomeTabContent(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun TrafficStatsCardSection(viewModel: MainViewModel) {
+    val strings = LocalAppStrings.current
+    val extended = LocalExtendedColors.current
+    val trafficStats by viewModel.trafficStats.collectAsStateWithLifecycle()
+
+    val rxSpeedText = remember(trafficStats.rxSpeedBps, strings.isRussian) {
+        LogFormatter.formatSpeed(trafficStats.rxSpeedBps, strings.isRussian)
+    }
+    val txSpeedText = remember(trafficStats.txSpeedBps, strings.isRussian) {
+        LogFormatter.formatSpeed(trafficStats.txSpeedBps, strings.isRussian)
+    }
+    val rxTotalText = remember(trafficStats.totalRxBytes, strings.isRussian) {
+        LogFormatter.formatBytes(trafficStats.totalRxBytes, strings.isRussian)
+    }
+    val txTotalText = remember(trafficStats.totalTxBytes, strings.isRussian) {
+        LogFormatter.formatBytes(trafficStats.totalTxBytes, strings.isRussian)
+    }
+
+    FastCard {
+        Text(
+            text = strings.throughput20s,
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            MetricCell(
+                label = strings.downloadSpeed,
+                value = rxSpeedText,
+                subValue = "${strings.sessionReceived}: $rxTotalText",
+                accentColor = extended.chartDownload,
+                modifier = Modifier.weight(1f)
+            )
+            MetricCell(
+                label = strings.uploadSpeed,
+                value = txSpeedText,
+                subValue = "${strings.sessionSent}: $txTotalText",
+                accentColor = extended.chartUpload,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        ThroughputChart(
+            history = trafficStats.history,
+            isRussian = strings.isRussian,
+            downloadLabel = strings.downloadSpeed,
+            uploadLabel = strings.uploadSpeed
+        )
+    }
+}
+
+@Composable
+private fun CoreLogCardSection(
+    viewModel: MainViewModel,
+    onShowConfig: () -> Unit,
+    onExportLogClick: () -> Unit
+) {
+    val strings = LocalAppStrings.current
+    val extended = LocalExtendedColors.current
+    val logs by viewModel.coreLogs.collectAsStateWithLifecycle()
+    var logExpanded by rememberSaveable { mutableStateOf(false) }
+
+    FastCard {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clickable(role = Role.Button) { logExpanded = !logExpanded }
+                .testTag("toggle_log_panel"),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "${strings.coreEventLog} (${logs.size})",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Icon(
+                imageVector = if (logExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        if (logExpanded) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FastActionButton(
+                    text = strings.singBoxConfig,
+                    icon = Icons.Outlined.Code,
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    borderColor = MaterialTheme.colorScheme.outlineVariant,
+                    onClick = onShowConfig,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("view_singbox_config_button")
+                )
+                IconButton(
+                    onClick = onExportLogClick,
+                    modifier = Modifier.testTag("export_log_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Download,
+                        contentDescription = strings.exportLog,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(
+                    onClick = viewModel::clearLogs,
+                    modifier = Modifier.testTag("clear_log_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = strings.clearLog,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 120.dp, max = 260.dp)
+                    .clip(LogBoxShape)
+                    .background(extended.logSurface, LogBoxShape)
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, LogBoxShape)
+                    .padding(12.dp)
+            ) {
+                if (logs.isEmpty()) {
+                    Text(
+                        text = strings.logEmpty,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = extended.logTimestamp
+                    )
+                } else {
+                    val scrollState = rememberScrollState()
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(scrollState),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        logs.takeLast(120).forEach { entry ->
+                            Text(
+                                text = "${entry.timestamp} [${entry.level}] ${entry.message}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = when (entry.level) {
+                                    "ERROR" -> MaterialTheme.colorScheme.error
+                                    "WARN" -> extended.statusWarning
+                                    else -> extended.logText
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

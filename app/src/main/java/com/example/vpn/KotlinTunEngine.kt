@@ -57,6 +57,17 @@ class KotlinTunEngine(
     private val tunWriteLock = Any()
     private val ipIdCounter = AtomicInteger(1)
     private val tcpSessions = ConcurrentHashMap<SessionKey, TcpSession>()
+    private val reaperWakeSignal = Channel<Unit>(Channel.CONFLATED)
+
+    private data class CachedDnsEntry(
+        val responseBytes: ByteArray,
+        val expiresAtMs: Long
+    )
+    private val dnsCacheLock = Any()
+    private val dnsCache = object : LinkedHashMap<String, CachedDnsEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedDnsEntry>?): Boolean =
+            size > MAX_DNS_CACHE_ENTRIES
+    }
 
     private val totalTxBytes = AtomicLong(0L)
     private val totalRxBytes = AtomicLong(0L)
@@ -113,6 +124,12 @@ class KotlinTunEngine(
             }
         }
 
+        fun hasUnackedSegments(): Boolean {
+            synchronized(txWindowLock) {
+                return unacked.isNotEmpty()
+            }
+        }
+
         fun notifyWindowAvailable() {
             synchronized(txWindowLock) {
                 if (!windowSignal.isCompleted) {
@@ -158,18 +175,35 @@ class KotlinTunEngine(
             }
         }
 
-        // Retransmission + idle session cleanup loop (every 250 ms)
+        // Event-driven adaptive retransmission + idle session cleanup loop:
+        // - 0 CPU wakeups when no TCP sessions are open
+        // - 500 ms interval only while unacknowledged server segments are in flight
+        // - 15 s interval when all open sessions are quiescent
         reaperJob = scope.launch {
             while (running.get() && isActive) {
-                delay(250L)
+                if (tcpSessions.isEmpty()) {
+                    reaperWakeSignal.receiveCatching().getOrNull() ?: break
+                    continue
+                }
+
                 val now = System.currentTimeMillis()
+                var anyUnacked = false
                 for (session in tcpSessions.values) {
                     if (session.closed.get()) continue
                     if (now - session.lastActivityMs > SESSION_IDLE_TIMEOUT_MS) {
                         closeSession(session.key, sendRst = false)
                         continue
                     }
-                    checkRetransmit(session, now)
+                    if (session.hasUnackedSegments()) {
+                        anyUnacked = true
+                        checkRetransmit(session, now)
+                    }
+                }
+
+                if (tcpSessions.isEmpty()) continue
+                val sleepMs = if (anyUnacked) 500L else 15_000L
+                withTimeoutOrNull(sleepMs) {
+                    reaperWakeSignal.receive()
                 }
             }
         }
@@ -182,6 +216,7 @@ class KotlinTunEngine(
         if (!running.compareAndSet(true, false)) return
         readerJob?.cancel()
         reaperJob?.cancel()
+        reaperWakeSignal.close()
         tcpSessions.values.forEach { session ->
             session.closed.set(true)
             session.txChannel.close()
@@ -189,6 +224,7 @@ class KotlinTunEngine(
             runCatching { session.socket?.close() }
         }
         tcpSessions.clear()
+        synchronized(dnsCacheLock) { dnsCache.clear() }
         runCatching { tunOut?.close() }
         tunOut = null
         scope.cancel()
@@ -342,6 +378,17 @@ class KotlinTunEngine(
                 }
             }
 
+            // Serve from bounded in-memory DNS cache to avoid redundant SOCKS5 TCP connections & radio wakeups
+            val cacheKey = extractDnsCacheKey(dnsQuery)
+            if (cacheKey != null) {
+                val cached = getCachedDnsResponse(cacheKey, dnsQuery)
+                if (cached != null) {
+                    val udpPacket = buildIpv4UdpPacket(dstIp, srcIp, 53, srcPort, cached)
+                    writeToTun(udpPacket)
+                    return
+                }
+            }
+
             val dnsServerIp = SingBoxConfigGenerator.resolveDnsTargetIp(settings)
             scope.launch {
                 forwardDnsOverTcp(
@@ -349,9 +396,68 @@ class KotlinTunEngine(
                     clientPort = srcPort,
                     requestedDnsIp = dstIp,
                     primaryDnsIp = dnsServerIp,
-                    dnsPayload = dnsQuery
+                    dnsPayload = dnsQuery,
+                    cacheKey = cacheKey
                 )
             }
+        }
+    }
+
+    private fun extractDnsCacheKey(dns: ByteArray): String? {
+        if (dns.size < 17) return null
+        val qdCount = readUnsignedShort(dns, 4)
+        if (qdCount != 1) return null
+        val sb = StringBuilder(48)
+        var pos = 12
+        while (pos < dns.size) {
+            val labelLen = dns[pos].toInt() and 0xFF
+            if (labelLen == 0) {
+                pos++
+                break
+            }
+            if ((labelLen and 0xC0) != 0 || pos + 1 + labelLen > dns.size) return null
+            if (sb.isNotEmpty()) sb.append('.')
+            for (i in 0 until labelLen) {
+                sb.append((dns[pos + 1 + i].toInt() and 0xFF).toChar().lowercaseChar())
+            }
+            pos += 1 + labelLen
+        }
+        if (pos + 4 > dns.size) return null
+        val qType = readUnsignedShort(dns, pos)
+        val qClass = readUnsignedShort(dns, pos + 2)
+        sb.append('|').append(qType).append('|').append(qClass)
+        return sb.toString()
+    }
+
+    private fun getCachedDnsResponse(cacheKey: String, query: ByteArray): ByteArray? {
+        val now = System.currentTimeMillis()
+        val template = synchronized(dnsCacheLock) {
+            val entry = dnsCache[cacheKey] ?: return null
+            if (now >= entry.expiresAtMs) {
+                dnsCache.remove(cacheKey)
+                return null
+            }
+            entry.responseBytes
+        }
+        if (template.size < 12 || query.size < 2) return null
+        val reply = template.copyOf()
+        // Patch the 2-byte DNS Transaction ID to match the current query
+        reply[0] = query[0]
+        reply[1] = query[1]
+        return reply
+    }
+
+    private fun putCachedDnsResponse(cacheKey: String, response: ByteArray) {
+        if (response.size < 12) return
+        val rcode = response[3].toInt() and 0x0F
+        val anCount = readUnsignedShort(response, 6)
+        if (rcode != 0 || anCount <= 0) return
+        val ttlMs = 60_000L
+        synchronized(dnsCacheLock) {
+            dnsCache[cacheKey] = CachedDnsEntry(
+                responseBytes = response.copyOf(),
+                expiresAtMs = System.currentTimeMillis() + ttlMs
+            )
         }
     }
 
@@ -404,7 +510,8 @@ class KotlinTunEngine(
         clientPort: Int,
         requestedDnsIp: Int,
         primaryDnsIp: String,
-        dnsPayload: ByteArray
+        dnsPayload: ByteArray,
+        cacheKey: String?
     ) {
         val candidates = if (primaryDnsIp == "8.8.8.8") {
             listOf("8.8.8.8", "1.1.1.1")
@@ -432,6 +539,9 @@ class KotlinTunEngine(
                     if (respLen in 12..4096) {
                         val respBytes = ByteArray(respLen)
                         dis.readFully(respBytes)
+                        if (cacheKey != null) {
+                            putCachedDnsResponse(cacheKey, respBytes)
+                        }
                         val udpPacket = buildIpv4UdpPacket(
                             srcIp = requestedDnsIp,
                             dstIp = clientIp,
@@ -507,6 +617,7 @@ class KotlinTunEngine(
                 clientWindow = (rawWindow shl winScale).coerceAtLeast(16384)
             )
             tcpSessions[key] = session
+            reaperWakeSignal.trySend(Unit)
             scope.launch {
                 establishAndRelayTcp(session)
             }
@@ -644,14 +755,20 @@ class KotlinTunEngine(
                 targetHost = targetIp,
                 targetPort = session.key.dstPort,
                 connectTimeoutMs = 8000,
-                readTimeoutMs = 60000,
+                readTimeoutMs = 8000,
                 protectSocket = { vpnService.protect(it) }
             )
             if (session.closed.get() || !running.get()) {
                 runCatching { socket.close() }
                 return
             }
-            runCatching { socket.tcpNoDelay = true }
+            // Clear handshake read timeout so long-lived push/messaging TCP streams (FCM, Telegram, WhatsApp)
+            // are NOT RST-killed every 60 seconds (which otherwise causes battery-draining reconnect storms).
+            runCatching {
+                socket.soTimeout = 0
+                socket.keepAlive = true
+                socket.tcpNoDelay = true
+            }
             session.socket = socket
             session.established = true
 
@@ -735,18 +852,16 @@ class KotlinTunEngine(
             val windowCap = session.clientWindow.coerceIn(4096, 65536)
             if (session.inFlightBytes() + payload.size <= windowCap) break
             val waiter = session.resetWindowSignal()
-            // Wait up to 40 ms for ACK before re-checking
-            val waitJob = scope.launch {
-                delay(40L)
-                if (!waiter.isCompleted) waiter.complete(Unit)
+            withTimeoutOrNull(40L) {
+                waiter.await()
             }
-            waiter.await()
-            waitJob.cancel()
         }
         if (session.closed.get()) return
 
         val segSeq: Long
+        var becameNonEmpty = false
         synchronized(session.txWindowLock) {
+            becameNonEmpty = session.unacked.isEmpty()
             segSeq = session.serverSeq
             session.serverSeq = (session.serverSeq + payload.size.toLong()) and 0xFFFFFFFFL
             session.unacked.addLast(
@@ -756,6 +871,9 @@ class KotlinTunEngine(
                     lastSentMs = System.currentTimeMillis()
                 )
             )
+        }
+        if (becameNonEmpty) {
+            reaperWakeSignal.trySend(Unit)
         }
 
         val packet = buildIpv4TcpPacket(
@@ -1149,7 +1267,8 @@ class KotlinTunEngine(
 
     companion object {
         private val EMPTY_BYTES = ByteArray(0)
-        private const val SESSION_IDLE_TIMEOUT_MS = 120_000L
+        private const val SESSION_IDLE_TIMEOUT_MS = 300_000L
+        private const val MAX_DNS_CACHE_ENTRIES = 256
 
         private fun seqDiff(a: Long, b: Long): Int = ((a - b) and 0xFFFFFFFFL).toInt()
     }
