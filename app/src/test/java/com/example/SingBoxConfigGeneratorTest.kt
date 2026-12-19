@@ -66,6 +66,11 @@ class SingBoxConfigGeneratorTest {
         assertEquals("local", directDns["type"])
         assertEquals("ipv4_only", dns["strategy"])
 
+        val inbounds = root["inbounds"] as List<Map<String, Any>>
+        val tunInbound = inbounds.first { it["type"] == "tun" }
+        assertEquals("gvisor", tunInbound["stack"])
+        assertEquals(listOf("172.19.0.1/30", "fdfe:dcba:9876::1/126"), tunInbound["address"])
+
         val route = root["route"] as Map<String, Any>
         assertEquals("dns-direct", route["default_domain_resolver"])
 

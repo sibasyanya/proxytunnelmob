@@ -63,11 +63,9 @@ object SingBoxConfigGenerator {
             "independent_cache" to true
         )
 
-        val tunAddresses = if (settings.ipv6Block) {
-            listOf("172.19.0.1/30")
-        } else {
-            listOf("172.19.0.1/30", "fdfe:dcba:9876::1/126")
-        }
+        // Always bind an IPv6 TUN address so Android captures ::/0 inside TUN;
+        // when ipv6Block is enabled, route rule rejects ::/0 immediately instead of leaking via carrier IPv6.
+        val tunAddresses = listOf("172.19.0.1/30", "fdfe:dcba:9876::1/126")
 
         val tunInbound = linkedMapOf<String, Any>(
             "type" to "tun",
@@ -77,7 +75,7 @@ object SingBoxConfigGenerator {
             "mtu" to settings.mtu.coerceIn(1280, 1500),
             "auto_route" to true,
             "strict_route" to true,
-            "stack" to "system"
+            "stack" to "gvisor"
         )
 
         val proxyOutbound = linkedMapOf<String, Any>(

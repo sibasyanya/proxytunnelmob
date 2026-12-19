@@ -241,11 +241,10 @@ class ProxyVpnService : VpnService() {
             .setSession("ProxyTunnel")
             .setMtu(settings.mtu.coerceIn(1280, 1500))
             .addAddress("172.19.0.1", 30)
-
-        if (!settings.ipv6Block) {
-            builder.addAddress("fdfe:dcba:9876::1", 126)
-            builder.addRoute("::", 0)
-        }
+            // Always capture IPv6 into TUN so carrier/Wi-Fi IPv6 never bypasses the proxy.
+            // When ipv6Block is true, the engine rejects IPv6 immediately, triggering instant Happy Eyeballs IPv4 fallback.
+            .addAddress("fdfe:dcba:9876::1", 126)
+            .addRoute("::", 0)
 
         // DNS server routed inside TUN
         val dnsIp = SingBoxConfigGenerator.resolveDnsTargetIp(settings)

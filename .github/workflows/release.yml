@@ -100,12 +100,18 @@ jobs:
               f.write(notes + "\n")
           PY
 
+      - name: Setup Go 1.24 for sing-box libbox
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
       - name: Cache native sing-box libbox.aar
         id: cache-libbox
         uses: actions/cache@v4
         with:
           path: app/libs/libbox.aar
-          key: libbox-aar-v1.12-api26-16kb
+          key: libbox-aar-v1.12-go124-api26-16kb
 
       - name: Build official sing-box v1.12+ libbox.aar (16 KB aligned)
         if: steps.cache-libbox.outputs.cache-hit != 'true'
@@ -129,9 +135,10 @@ jobs:
           SINGBOX_TAG="${SINGBOX_TAG:-v1.12.0}"
           echo "Building sing-box libbox.aar from tag ${SINGBOX_TAG}"
 
+          export ANDROID_HOME="${SDK_DIR}"
           export ANDROID_NDK_HOME="${NDK_DIR}"
-          go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.5
-          go install github.com/sagernet/gomobile/cmd/gobind@v0.1.5
+          go install -v github.com/sagernet/gomobile/cmd/gomobile@latest
+          go install -v github.com/sagernet/gomobile/cmd/gobind@latest
           export PATH="$(go env GOPATH)/bin:$PATH"
           gomobile init
           rm -rf /tmp/sing-box
@@ -145,6 +152,7 @@ jobs:
             -tags="with_gvisor,with_quic,with_utls,with_clash_api" \
             -o "${GITHUB_WORKSPACE}/app/libs/libbox.aar" \
             ./experimental/libbox
+          ls -lh "${GITHUB_WORKSPACE}/app/libs/libbox.aar"
 
       - name: Prepare Signing Keystore
         shell: bash

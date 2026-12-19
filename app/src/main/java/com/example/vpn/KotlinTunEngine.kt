@@ -7,11 +7,14 @@ import com.example.core.SingBoxConfigGenerator
 import com.example.model.ProxyProtocol
 import com.example.model.ProxyServer
 import com.example.model.TunnelSettings
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.DataInputStream
@@ -20,21 +23,24 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Pure-Kotlin userspace IPv4 TUN forwarder over SOCKS5 / HTTP CONNECT.
- * Used as a real, functional engine when native `libbox.aar` is not yet packaged in `app/libs/`.
+ * Production-grade pure-Kotlin userspace TUN engine over SOCKS5 / HTTP CONNECT.
  *
- * Features:
- * - Protects every upstream socket with `vpnService.protect(socket)` (prevents routing loops).
- * - Intercepts UDP port 53 DNS packets and forwards them over TCP (RFC 1035) via the proxy.
- * - Blocks IPv6 and QUIC/UDP 443 according to user settings.
- * - Forwards IPv4 TCP streams through SOCKS5 (with optional auth) or HTTP CONNECT.
- * - Tracks exact real RX/TX bytes transferred through the tunnel.
+ * Key reliability features:
+ * - Strictly ordered per-session TCP stream reassembly + FIFO writer channel (fixes TLS 1.3
+ *   post-quantum ML-KEM multi-packet ClientHello used by Chrome, Google Gemini, and ChatGPT).
+ * - Advertises explicit TCP MSS option in SYN-ACK and honors client Window Scaling & flow control
+ *   with an unacknowledged segment retransmission queue (prevents TUN buffer overflows on large transfers).
+ * - Suppresses DNS AAAA queries when IPv6 blocking is active and rejects IPv6 TCP/UDP with immediate
+ *   TCPv6 RST / ICMPv6 Unreachable for <1 ms Happy Eyeballs IPv4 fallback.
+ * - Rejects blocked QUIC (UDP 443) with ICMPv4 Port Unreachable so Cronet/Chrome switches to TCP immediately.
+ * - Computes full RFC-compliant IPv4, TCP, UDP, ICMPv4, TCPv6, and ICMPv6 checksums.
  */
 class KotlinTunEngine(
     private val vpnService: VpnService,
@@ -53,7 +59,11 @@ class KotlinTunEngine(
     private val totalRxBytes = AtomicLong(0L)
 
     private var readerJob: Job? = null
+    private var reaperJob: Job? = null
     private var tunOut: FileOutputStream? = null
+
+    private val effectiveMtu: Int = settings.mtu.coerceIn(1280, 1500)
+    private val advertisedMss: Int = (effectiveMtu - 40).coerceIn(536, 1460)
 
     data class SessionKey(
         val srcIp: Int,
@@ -62,13 +72,61 @@ class KotlinTunEngine(
         val dstPort: Int
     )
 
+    private data class UnackedSegment(
+        val seq: Long,
+        val payload: ByteArray,
+        var lastSentMs: Long,
+        var retries: Int = 0
+    ) {
+        val endSeq: Long get() = (seq + payload.size.toLong()) and 0xFFFFFFFFL
+    }
+
     private class TcpSession(
         val key: SessionKey,
-        @Volatile var clientSeq: Long,
+        val initialServerSeq: Long,
+        @Volatile var expectedClientSeq: Long,
         @Volatile var serverSeq: Long,
+        @Volatile var clientAckedSeq: Long,
+        @Volatile var clientWindowScale: Int,
+        @Volatile var clientWindow: Int,
+        @Volatile var established: Boolean = false,
         @Volatile var socket: Socket? = null,
-        val closed: AtomicBoolean = AtomicBoolean(false)
-    )
+        @Volatile var lastActivityMs: Long = System.currentTimeMillis(),
+        @Volatile var dupAckCount: Int = 0,
+        @Volatile var lastDupAckSeq: Long = -1L,
+        val closed: AtomicBoolean = AtomicBoolean(false),
+        val txChannel: Channel<ByteArray> = Channel(Channel.UNLIMITED),
+        val outOfOrderLock: Any = Any(),
+        val outOfOrderBuf: TreeMap<Long, ByteArray> = TreeMap { a, b -> seqDiff(a, b) },
+        val txWindowLock: Any = Any(),
+        val unacked: ArrayDeque<UnackedSegment> = ArrayDeque(),
+        @Volatile var windowSignal: CompletableDeferred<Unit> = CompletableDeferred()
+    ) {
+        fun inFlightBytes(): Int {
+            synchronized(txWindowLock) {
+                var sum = 0
+                for (seg in unacked) sum += seg.payload.size
+                return sum
+            }
+        }
+
+        fun notifyWindowAvailable() {
+            synchronized(txWindowLock) {
+                if (!windowSignal.isCompleted) {
+                    windowSignal.complete(Unit)
+                }
+            }
+        }
+
+        fun resetWindowSignal(): CompletableDeferred<Unit> {
+            synchronized(txWindowLock) {
+                if (windowSignal.isCompleted) {
+                    windowSignal = CompletableDeferred()
+                }
+                return windowSignal
+            }
+        }
+    }
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -77,7 +135,7 @@ class KotlinTunEngine(
         tunOut = output
 
         readerJob = scope.launch {
-            val packet = ByteArray(settings.mtu.coerceIn(1280, 1500) + 128)
+            val packet = ByteArray(effectiveMtu + 256)
             try {
                 while (running.get() && isActive) {
                     val length = input.read(packet)
@@ -96,6 +154,22 @@ class KotlinTunEngine(
                 stop()
             }
         }
+
+        // Retransmission + idle session cleanup loop (every 250 ms)
+        reaperJob = scope.launch {
+            while (running.get() && isActive) {
+                delay(250L)
+                val now = System.currentTimeMillis()
+                for (session in tcpSessions.values) {
+                    if (session.closed.get()) continue
+                    if (now - session.lastActivityMs > SESSION_IDLE_TIMEOUT_MS) {
+                        closeSession(session.key, sendRst = false)
+                        continue
+                    }
+                    checkRetransmit(session, now)
+                }
+            }
+        }
     }
 
     fun getTotalTxBytes(): Long = totalTxBytes.get()
@@ -104,8 +178,11 @@ class KotlinTunEngine(
     fun stop() {
         if (!running.compareAndSet(true, false)) return
         readerJob?.cancel()
+        reaperJob?.cancel()
         tcpSessions.values.forEach { session ->
             session.closed.set(true)
+            session.txChannel.close()
+            session.notifyWindowAvailable()
             runCatching { session.socket?.close() }
         }
         tcpSessions.clear()
@@ -117,7 +194,8 @@ class KotlinTunEngine(
     private fun handlePacket(packet: ByteArray, length: Int) {
         val version = (packet[0].toInt() ushr 4) and 0x0F
         if (version == 6) {
-            // Drop IPv6 packets when IPv6 leak blocking is enabled
+            // IPv4-only fallback engine: reject IPv6 immediately so Happy Eyeballs falls back to IPv4 in <1 ms
+            rejectIpv6Packet(packet, length)
             return
         }
         if (version != 4 || length < 20) return
@@ -135,6 +213,98 @@ class KotlinTunEngine(
         }
     }
 
+    // -------------------------------------------------------------------------
+    // IPv6 Instant Reject (forces <1 ms Happy Eyeballs IPv4 fallback)
+    // -------------------------------------------------------------------------
+
+    private fun rejectIpv6Packet(packet: ByteArray, length: Int) {
+        if (length < 40) return
+        val nextHeader = packet[6].toInt() and 0xFF
+        val srcIp6 = packet.copyOfRange(8, 24)
+        val dstIp6 = packet.copyOfRange(24, 40)
+
+        if (nextHeader == 6 && length >= 60) {
+            // Send immediate TCPv6 RST so connect() fails in <1 ms instead of stalling
+            val srcPort = readUnsignedShort(packet, 40)
+            val dstPort = readUnsignedShort(packet, 42)
+            val seq = readUnsignedInt(packet, 44)
+            val flags = packet[53].toInt() and 0xFF
+            if ((flags and 0x04) != 0) return // Don't reply to RST
+            val ack = (seq + 1L) and 0xFFFFFFFFL
+            val rst = buildIpv6TcpRst(dstIp6, srcIp6, dstPort, srcPort, ack)
+            writeToTun(rst)
+        } else if (nextHeader != 58) {
+            // Send ICMPv6 Destination Unreachable (Type 1, Code 1 - Admin Prohibited)
+            val icmp = buildIpv6Unreachable(dstIp6, srcIp6, packet, length)
+            writeToTun(icmp)
+        }
+    }
+
+    private fun buildIpv6TcpRst(
+        srcIp6: ByteArray,
+        dstIp6: ByteArray,
+        srcPort: Int,
+        dstPort: Int,
+        ackNum: Long
+    ): ByteArray {
+        val buf = ByteBuffer.allocate(60)
+        // IPv6 Header (40 bytes)
+        buf.putInt(0x60000000)
+        buf.putShort(20.toShort()) // payload length
+        buf.put(6.toByte()) // TCP
+        buf.put(64.toByte()) // hop limit
+        buf.put(srcIp6)
+        buf.put(dstIp6)
+        // TCP Header (20 bytes)
+        buf.putShort(srcPort.toShort())
+        buf.putShort(dstPort.toShort())
+        buf.putInt(0)
+        buf.putInt(ackNum.toInt())
+        buf.put(0x50.toByte())
+        buf.put(0x14.toByte()) // RST + ACK
+        buf.putShort(0)
+        buf.putShort(0)
+        buf.putShort(0)
+
+        val bytes = buf.array()
+        val csum = computeIpv6UpperChecksum(srcIp6, dstIp6, 6, bytes, 40, 20)
+        bytes[56] = ((csum ushr 8) and 0xFF).toByte()
+        bytes[57] = (csum and 0xFF).toByte()
+        return bytes
+    }
+
+    private fun buildIpv6Unreachable(
+        srcIp6: ByteArray,
+        dstIp6: ByteArray,
+        original: ByteArray,
+        origLen: Int
+    ): ByteArray {
+        val quoteLen = origLen.coerceAtMost(128)
+        val icmpLen = 8 + quoteLen
+        val buf = ByteBuffer.allocate(40 + icmpLen)
+        buf.putInt(0x60000000)
+        buf.putShort(icmpLen.toShort())
+        buf.put(58.toByte()) // ICMPv6
+        buf.put(64.toByte())
+        buf.put(srcIp6)
+        buf.put(dstIp6)
+        buf.put(1.toByte()) // Type 1: Destination Unreachable
+        buf.put(1.toByte()) // Code 1: Administratively Prohibited
+        buf.putShort(0) // Checksum placeholder
+        buf.putInt(0) // Unused
+        buf.put(original, 0, quoteLen)
+
+        val bytes = buf.array()
+        val csum = computeIpv6UpperChecksum(srcIp6, dstIp6, 58, bytes, 40, icmpLen)
+        bytes[42] = ((csum ushr 8) and 0xFF).toByte()
+        bytes[43] = (csum and 0xFF).toByte()
+        return bytes
+    }
+
+    // -------------------------------------------------------------------------
+    // UDP: DNS-over-TCP + AAAA Filtering + Instant QUIC Rejection
+    // -------------------------------------------------------------------------
+
     private fun handleUdpPacket(
         packet: ByteArray,
         ihl: Int,
@@ -149,68 +319,136 @@ class KotlinTunEngine(
         val payloadLen = length - payloadOffset
         if (payloadLen <= 0) return
 
-        // Reject QUIC / UDP 443 or non-DNS UDP under HTTP proxy
+        // Reject QUIC / UDP 443 immediately with ICMP Port Unreachable for instant TCP fallback
         if (dstPort == 443 && (settings.quicBlock || proxy.protocol == ProxyProtocol.HTTP)) {
+            val icmp = buildIpv4PortUnreachable(dstIp, srcIp, packet, length)
+            writeToTun(icmp)
             return
         }
 
-        // Hijack DNS port 53 and resolve over TCP through the proxy (works even on SOCKS5 without UDP)
+        // Intercept DNS port 53
         if (dstPort == 53) {
             val dnsQuery = packet.copyOfRange(payloadOffset, payloadOffset + payloadLen)
+            // When IPv6 blocking is enabled, immediately return empty NOERROR for AAAA (type 28) queries
+            if (settings.ipv6Block && isDnsAaaaQuery(dnsQuery)) {
+                val emptyResp = buildEmptyDnsNoErrorResponse(dnsQuery)
+                if (emptyResp != null) {
+                    val udpPacket = buildIpv4UdpPacket(dstIp, srcIp, 53, srcPort, emptyResp)
+                    writeToTun(udpPacket)
+                    return
+                }
+            }
+
             val dnsServerIp = SingBoxConfigGenerator.resolveDnsTargetIp(settings)
             scope.launch {
                 forwardDnsOverTcp(
                     clientIp = srcIp,
                     clientPort = srcPort,
                     requestedDnsIp = dstIp,
-                    upstreamDnsIp = dnsServerIp,
+                    primaryDnsIp = dnsServerIp,
                     dnsPayload = dnsQuery
                 )
             }
         }
     }
 
+    private fun isDnsAaaaQuery(dns: ByteArray): Boolean {
+        if (dns.size < 17) return false
+        val qdCount = readUnsignedShort(dns, 4)
+        if (qdCount != 1) return false
+        var pos = 12
+        while (pos < dns.size) {
+            val labelLen = dns[pos].toInt() and 0xFF
+            if (labelLen == 0) {
+                pos++
+                break
+            }
+            if ((labelLen and 0xC0) != 0) return false
+            pos += 1 + labelLen
+        }
+        if (pos + 4 > dns.size) return false
+        val qType = readUnsignedShort(dns, pos)
+        return qType == 28 // AAAA
+    }
+
+    private fun buildEmptyDnsNoErrorResponse(query: ByteArray): ByteArray? {
+        if (query.size < 12) return null
+        val resp = query.copyOf()
+        // QR=1, keep OPCODE/RD, RA=1, RCODE=0 (NOERROR)
+        resp[2] = ((resp[2].toInt() and 0x79) or 0x80).toByte()
+        resp[3] = 0x80.toByte()
+        // ANCOUNT=0, NSCOUNT=0, ARCOUNT=0 (strip EDNS OPT section if present)
+        var pos = 12
+        while (pos < query.size) {
+            val len = query[pos].toInt() and 0xFF
+            if (len == 0) {
+                pos++
+                break
+            }
+            pos += 1 + len
+        }
+        val endOfQuestion = pos + 4
+        if (endOfQuestion > query.size) return null
+        val trimmed = resp.copyOf(endOfQuestion)
+        trimmed[6] = 0; trimmed[7] = 0
+        trimmed[8] = 0; trimmed[9] = 0
+        trimmed[10] = 0; trimmed[11] = 0
+        return trimmed
+    }
+
     private fun forwardDnsOverTcp(
         clientIp: Int,
         clientPort: Int,
         requestedDnsIp: Int,
-        upstreamDnsIp: String,
+        primaryDnsIp: String,
         dnsPayload: ByteArray
     ) {
-        try {
-            val socket = ProxySocketConnector.openTunnel(
-                proxy = proxy,
-                targetHost = upstreamDnsIp,
-                targetPort = 53,
-                connectTimeoutMs = 5000,
-                readTimeoutMs = 5000,
-                protectSocket = { vpnService.protect(it) }
-            )
-            socket.use { s ->
-                val dos = DataOutputStream(s.getOutputStream())
-                val dis = DataInputStream(s.getInputStream())
-                dos.writeShort(dnsPayload.size)
-                dos.write(dnsPayload)
-                dos.flush()
+        val candidates = if (primaryDnsIp == "8.8.8.8") {
+            listOf("8.8.8.8", "1.1.1.1")
+        } else {
+            listOf(primaryDnsIp, "8.8.8.8")
+        }
+        for (targetDns in candidates) {
+            try {
+                val socket = ProxySocketConnector.openTunnel(
+                    proxy = proxy,
+                    targetHost = targetDns,
+                    targetPort = 53,
+                    connectTimeoutMs = 4500,
+                    readTimeoutMs = 4500,
+                    protectSocket = { vpnService.protect(it) }
+                )
+                socket.use { s ->
+                    val dos = DataOutputStream(s.getOutputStream())
+                    val dis = DataInputStream(s.getInputStream())
+                    dos.writeShort(dnsPayload.size)
+                    dos.write(dnsPayload)
+                    dos.flush()
 
-                val respLen = dis.readUnsignedShort()
-                if (respLen in 1..4096) {
-                    val respBytes = ByteArray(respLen)
-                    dis.readFully(respBytes)
-                    val udpPacket = buildIpv4UdpPacket(
-                        srcIp = requestedDnsIp,
-                        dstIp = clientIp,
-                        srcPort = 53,
-                        dstPort = clientPort,
-                        payload = respBytes
-                    )
-                    writeToTun(udpPacket)
+                    val respLen = dis.readUnsignedShort()
+                    if (respLen in 12..4096) {
+                        val respBytes = ByteArray(respLen)
+                        dis.readFully(respBytes)
+                        val udpPacket = buildIpv4UdpPacket(
+                            srcIp = requestedDnsIp,
+                            dstIp = clientIp,
+                            srcPort = 53,
+                            dstPort = clientPort,
+                            payload = respBytes
+                        )
+                        writeToTun(udpPacket)
+                        return
+                    }
                 }
+            } catch (_: Exception) {
+                // Try fallback resolver
             }
-        } catch (_: Exception) {
-            // Silently ignore transient DNS timeouts so TUN loop stays resilient
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Ordered TCP State Machine with Reassembly, MSS, Windowing & Retransmit
+    // -------------------------------------------------------------------------
 
     private fun handleTcpPacket(
         packet: ByteArray,
@@ -223,10 +461,12 @@ class KotlinTunEngine(
         val srcPort = readUnsignedShort(packet, ihl)
         val dstPort = readUnsignedShort(packet, ihl + 2)
         val seqNum = readUnsignedInt(packet, ihl + 4)
+        val ackNum = readUnsignedInt(packet, ihl + 8)
         val dataOffset = ((packet[ihl + 12].toInt() ushr 4) and 0x0F) * 4
         if (dataOffset < 20 || length < ihl + dataOffset) return
 
         val flags = packet[ihl + 13].toInt() and 0xFF
+        val rawWindow = readUnsignedShort(packet, ihl + 14)
         val isSyn = (flags and 0x02) != 0
         val isAck = (flags and 0x10) != 0
         val isFin = (flags and 0x01) != 0
@@ -242,99 +482,330 @@ class KotlinTunEngine(
         }
 
         if (isSyn && !isAck) {
-            // New TCP connection
-            closeSession(key, sendRst = false)
-            val initialServerSeq = (System.nanoTime() and 0x7FFFFFFFL) + 1000L
+            val existing = tcpSessions[key]
+            if (existing != null && !existing.closed.get()) {
+                // Retransmitted SYN: do NOT kill an active/connecting upstream tunnel
+                if (existing.established && existing.expectedClientSeq == ((seqNum + 1L) and 0xFFFFFFFFL)) {
+                    sendTcpSynAck(existing)
+                }
+                return
+            }
+
+            val winScale = parseWindowScaleOption(packet, ihl + 20, dataOffset - 20)
+            val initialServerSeq = ((System.nanoTime() and 0x7FFFFFFFL) + 1000L) and 0xFFFFFFFFL
+            val nextServerSeq = (initialServerSeq + 1L) and 0xFFFFFFFFL
             val session = TcpSession(
                 key = key,
-                clientSeq = (seqNum + 1L) and 0xFFFFFFFFL,
-                serverSeq = initialServerSeq
+                initialServerSeq = initialServerSeq,
+                expectedClientSeq = (seqNum + 1L) and 0xFFFFFFFFL,
+                serverSeq = nextServerSeq,
+                clientAckedSeq = nextServerSeq,
+                clientWindowScale = winScale,
+                clientWindow = (rawWindow shl winScale).coerceAtLeast(16384)
             )
             tcpSessions[key] = session
             scope.launch {
-                establishUpstreamTcp(session)
+                establishAndRelayTcp(session)
             }
             return
         }
 
         val session = tcpSessions[key] ?: return
+        if (session.closed.get()) return
+        session.lastActivityMs = System.currentTimeMillis()
 
+        // Process ACK & flow-control window updates
+        if (isAck) {
+            processClientAck(session, ackNum, rawWindow)
+        }
+
+        // Process incoming client payload with strict sequence ordering & reassembly
         if (payloadLen > 0) {
             val data = packet.copyOfRange(payloadOffset, payloadOffset + payloadLen)
-            session.clientSeq = (seqNum + payloadLen.toLong()) and 0xFFFFFFFFL
-            val sock = session.socket
-            if (sock != null && !session.closed.get()) {
-                scope.launch {
-                    try {
-                        sock.getOutputStream().write(data)
-                        sock.getOutputStream().flush()
-                        sendTcpControl(session, flags = 0x10) // ACK
-                    } catch (_: Exception) {
-                        closeSession(key, sendRst = true)
-                    }
+            deliverOrderedClientPayload(session, seqNum, data)
+        }
+
+        if (isFin) {
+            val finSeq = (seqNum + payloadLen.toLong()) and 0xFFFFFFFFL
+            if (seqDiff(finSeq, session.expectedClientSeq) == 0) {
+                session.expectedClientSeq = (finSeq + 1L) and 0xFFFFFFFFL
+                session.txChannel.close()
+                sendTcpControl(session, flags = 0x10) // ACK client FIN
+                runCatching { session.socket?.shutdownOutput() }
+            }
+        }
+    }
+
+    private fun processClientAck(session: TcpSession, ackNum: Long, rawWindow: Int) {
+        val scaledWindow = (rawWindow shl session.clientWindowScale).coerceAtMost(256 * 1024)
+        session.clientWindow = scaledWindow
+
+        var fastRetransmitSeg: UnackedSegment? = null
+        synchronized(session.txWindowLock) {
+            val advance = seqDiff(ackNum, session.clientAckedSeq)
+            if (advance > 0) {
+                session.clientAckedSeq = ackNum
+                session.dupAckCount = 0
+                session.lastDupAckSeq = -1L
+                while (session.unacked.isNotEmpty() &&
+                    seqDiff(session.unacked.first().endSeq, ackNum) <= 0
+                ) {
+                    session.unacked.removeFirst()
+                }
+                session.notifyWindowAvailable()
+            } else if (advance == 0 && session.unacked.isNotEmpty()) {
+                if (ackNum == session.lastDupAckSeq) {
+                    session.dupAckCount++
+                } else {
+                    session.lastDupAckSeq = ackNum
+                    session.dupAckCount = 1
+                }
+                if (session.dupAckCount == 3) {
+                    fastRetransmitSeg = session.unacked.firstOrNull()
+                    session.dupAckCount = 0
                 }
             }
         }
 
-        if (isFin) {
-            session.clientSeq = (seqNum + payloadLen.toLong() + 1L) and 0xFFFFFFFFL
-            sendTcpControl(session, flags = 0x11) // FIN + ACK
-            closeSession(key, sendRst = false)
+        fastRetransmitSeg?.let { seg ->
+            seg.lastSentMs = System.currentTimeMillis()
+            val pkt = buildIpv4TcpPacket(
+                srcIp = session.key.dstIp,
+                dstIp = session.key.srcIp,
+                srcPort = session.key.dstPort,
+                dstPort = session.key.srcPort,
+                seq = seg.seq,
+                ack = session.expectedClientSeq,
+                flags = 0x18,
+                payload = seg.payload
+            )
+            writeToTun(pkt)
         }
     }
 
-    private fun establishUpstreamTcp(session: TcpSession) {
+    private fun deliverOrderedClientPayload(session: TcpSession, seqNum: Long, data: ByteArray) {
+        synchronized(session.outOfOrderLock) {
+            val expected = session.expectedClientSeq
+            val diff = seqDiff(seqNum, expected)
+            if (diff == 0) {
+                // Exact next expected segment
+                session.txChannel.trySend(data)
+                session.expectedClientSeq = (expected + data.size.toLong()) and 0xFFFFFFFFL
+                drainOutOfOrder(session)
+            } else if (diff < 0) {
+                // Duplicate or partially overlapping retransmit
+                val overlap = -diff
+                if (overlap < data.size) {
+                    val fresh = data.copyOfRange(overlap, data.size)
+                    session.txChannel.trySend(fresh)
+                    session.expectedClientSeq = (expected + fresh.size.toLong()) and 0xFFFFFFFFL
+                    drainOutOfOrder(session)
+                }
+            } else {
+                // Future out-of-order segment: buffer up to 32 segments
+                if (session.outOfOrderBuf.size < 32 && !session.outOfOrderBuf.containsKey(seqNum)) {
+                    session.outOfOrderBuf[seqNum] = data
+                }
+            }
+        }
+        // Immediately ACK current cumulative expectedClientSeq
+        sendTcpControl(session, flags = 0x10)
+    }
+
+    private fun drainOutOfOrder(session: TcpSession) {
+        while (session.outOfOrderBuf.isNotEmpty()) {
+            val firstKey = session.outOfOrderBuf.firstKey()
+            val diff = seqDiff(firstKey, session.expectedClientSeq)
+            if (diff > 0) break
+            val segData = session.outOfOrderBuf.remove(firstKey) ?: break
+            if (diff == 0) {
+                session.txChannel.trySend(segData)
+                session.expectedClientSeq = (session.expectedClientSeq + segData.size.toLong()) and 0xFFFFFFFFL
+            } else {
+                val overlap = -diff
+                if (overlap < segData.size) {
+                    val fresh = segData.copyOfRange(overlap, segData.size)
+                    session.txChannel.trySend(fresh)
+                    session.expectedClientSeq = (session.expectedClientSeq + fresh.size.toLong()) and 0xFFFFFFFFL
+                }
+            }
+        }
+    }
+
+    private suspend fun establishAndRelayTcp(session: TcpSession) {
         val targetIp = intToIpv4(session.key.dstIp)
+        var writerJob: Job? = null
         try {
             val socket = ProxySocketConnector.openTunnel(
                 proxy = proxy,
                 targetHost = targetIp,
                 targetPort = session.key.dstPort,
-                connectTimeoutMs = 6000,
-                readTimeoutMs = 30000,
+                connectTimeoutMs = 8000,
+                readTimeoutMs = 60000,
                 protectSocket = { vpnService.protect(it) }
             )
             if (session.closed.get() || !running.get()) {
                 runCatching { socket.close() }
                 return
             }
+            runCatching { socket.tcpNoDelay = true }
             session.socket = socket
+            session.established = true
 
-            // Send SYN-ACK back to TUN client
-            sendTcpControl(session, flags = 0x12)
-            session.serverSeq = (session.serverSeq + 1L) and 0xFFFFFFFFL
+            // Send SYN-ACK with MSS option (serverSeq is already initialServerSeq + 1)
+            sendTcpSynAck(session)
 
-            // Relay upstream -> TUN
-            val input = socket.getInputStream()
-            val maxChunk = (settings.mtu.coerceIn(1280, 1500) - 60).coerceAtLeast(512)
-            val buffer = ByteArray(maxChunk)
-            while (!session.closed.get() && running.get()) {
-                val read = input.read(buffer)
-                if (read <= 0) break
-                val chunk = buffer.copyOf(read)
-                val tcpPacket = buildIpv4TcpPacket(
-                    srcIp = session.key.dstIp,
-                    dstIp = session.key.srcIp,
-                    srcPort = session.key.dstPort,
-                    dstPort = session.key.srcPort,
-                    seq = session.serverSeq,
-                    ack = session.clientSeq,
-                    flags = 0x18, // PSH + ACK
-                    payload = chunk
-                )
-                session.serverSeq = (session.serverSeq + read.toLong()) and 0xFFFFFFFFL
-                writeToTun(tcpPacket)
+            // Single strictly ordered FIFO writer coroutine for client -> upstream proxy
+            val outStream = socket.getOutputStream()
+            writerJob = scope.launch {
+                try {
+                    for (chunk in session.txChannel) {
+                        if (session.closed.get()) break
+                        outStream.write(chunk)
+                        outStream.flush()
+                        session.lastActivityMs = System.currentTimeMillis()
+                    }
+                } catch (_: Exception) {
+                    closeSession(session.key, sendRst = true)
+                }
             }
+
+            // Upstream proxy -> TUN reader with flow-control windowing
+            val inStream = socket.getInputStream()
+            val maxSegment = advertisedMss.coerceAtMost(1360)
+            val buffer = ByteArray(maxSegment)
+            while (!session.closed.get() && running.get()) {
+                val read = inStream.read(buffer)
+                if (read <= 0) break
+                session.lastActivityMs = System.currentTimeMillis()
+                val chunk = buffer.copyOf(read)
+                sendPacedServerSegment(session, chunk)
+            }
+
+            // Graceful FIN + ACK when upstream closes cleanly
             if (!session.closed.get()) {
-                sendTcpControl(session, flags = 0x11) // FIN + ACK
+                sendTcpControl(session, flags = 0x11)
+                session.serverSeq = (session.serverSeq + 1L) and 0xFFFFFFFFL
             }
         } catch (_: Exception) {
             if (!session.closed.get()) {
                 sendTcpControl(session, flags = 0x14) // RST + ACK
             }
         } finally {
+            writerJob?.cancel()
             closeSession(session.key, sendRst = false)
         }
+    }
+
+    private suspend fun sendPacedServerSegment(session: TcpSession, payload: ByteArray) {
+        // Respect client advertised window and cap in-flight bytes to prevent TUN buffer drops
+        while (!session.closed.get() && running.get()) {
+            val windowCap = session.clientWindow.coerceIn(4096, 65536)
+            if (session.inFlightBytes() + payload.size <= windowCap) break
+            val waiter = session.resetWindowSignal()
+            // Wait up to 40 ms for ACK before re-checking
+            val waitJob = scope.launch {
+                delay(40L)
+                if (!waiter.isCompleted) waiter.complete(Unit)
+            }
+            waiter.await()
+            waitJob.cancel()
+        }
+        if (session.closed.get()) return
+
+        val segSeq: Long
+        synchronized(session.txWindowLock) {
+            segSeq = session.serverSeq
+            session.serverSeq = (session.serverSeq + payload.size.toLong()) and 0xFFFFFFFFL
+            session.unacked.addLast(
+                UnackedSegment(
+                    seq = segSeq,
+                    payload = payload,
+                    lastSentMs = System.currentTimeMillis()
+                )
+            )
+        }
+
+        val packet = buildIpv4TcpPacket(
+            srcIp = session.key.dstIp,
+            dstIp = session.key.srcIp,
+            srcPort = session.key.dstPort,
+            dstPort = session.key.srcPort,
+            seq = segSeq,
+            ack = session.expectedClientSeq,
+            flags = 0x18, // PSH + ACK
+            payload = payload
+        )
+        writeToTun(packet)
+    }
+
+    private fun checkRetransmit(session: TcpSession, now: Long) {
+        var toResend: UnackedSegment? = null
+        var tooManyRetries = false
+        synchronized(session.txWindowLock) {
+            val head = session.unacked.firstOrNull() ?: return
+            val rto = (500L shl head.retries.coerceAtMost(4)).coerceAtMost(8000L)
+            if (now - head.lastSentMs >= rto) {
+                if (head.retries >= 6) {
+                    tooManyRetries = true
+                } else {
+                    head.retries++
+                    head.lastSentMs = now
+                    toResend = head
+                }
+            }
+        }
+        if (tooManyRetries) {
+            closeSession(session.key, sendRst = true)
+            return
+        }
+        toResend?.let { seg ->
+            val pkt = buildIpv4TcpPacket(
+                srcIp = session.key.dstIp,
+                dstIp = session.key.srcIp,
+                srcPort = session.key.dstPort,
+                dstPort = session.key.srcPort,
+                seq = seg.seq,
+                ack = session.expectedClientSeq,
+                flags = 0x18,
+                payload = seg.payload
+            )
+            writeToTun(pkt)
+        }
+    }
+
+    private fun parseWindowScaleOption(packet: ByteArray, optStart: Int, optLen: Int): Int {
+        var i = optStart
+        val end = (optStart + optLen).coerceAtMost(packet.size)
+        while (i < end) {
+            val kind = packet[i].toInt() and 0xFF
+            if (kind == 0) break // End of options
+            if (kind == 1) {
+                i++ // NOP
+                continue
+            }
+            if (i + 1 >= end) break
+            val len = packet[i + 1].toInt() and 0xFF
+            if (len < 2 || i + len > end) break
+            if (kind == 3 && len == 3) {
+                return (packet[i + 2].toInt() and 0xFF).coerceIn(0, 14)
+            }
+            i += len
+        }
+        return 0
+    }
+
+    private fun sendTcpSynAck(session: TcpSession) {
+        val packet = buildIpv4TcpSynAckWithMss(
+            srcIp = session.key.dstIp,
+            dstIp = session.key.srcIp,
+            srcPort = session.key.dstPort,
+            dstPort = session.key.srcPort,
+            seq = session.initialServerSeq,
+            ack = session.expectedClientSeq,
+            mss = advertisedMss
+        )
+        writeToTun(packet)
     }
 
     private fun sendTcpControl(session: TcpSession, flags: Int) {
@@ -344,7 +815,7 @@ class KotlinTunEngine(
             srcPort = session.key.dstPort,
             dstPort = session.key.srcPort,
             seq = session.serverSeq,
-            ack = session.clientSeq,
+            ack = session.expectedClientSeq,
             flags = flags,
             payload = EMPTY_BYTES
         )
@@ -354,6 +825,8 @@ class KotlinTunEngine(
     private fun closeSession(key: SessionKey, sendRst: Boolean) {
         val session = tcpSessions.remove(key) ?: return
         if (session.closed.compareAndSet(false, true)) {
+            session.txChannel.close()
+            session.notifyWindowAvailable()
             if (sendRst) {
                 sendTcpControl(session, flags = 0x14)
             }
@@ -371,6 +844,49 @@ class KotlinTunEngine(
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Packet Builders & Full Checksums
+    // -------------------------------------------------------------------------
+
+    private fun buildIpv4PortUnreachable(
+        srcIp: Int,
+        dstIp: Int,
+        original: ByteArray,
+        origLen: Int
+    ): ByteArray {
+        val origIhl = (original[0].toInt() and 0x0F) * 4
+        val quoteLen = (origIhl + 8).coerceAtMost(origLen)
+        val icmpLen = 8 + quoteLen
+        val totalLen = 20 + icmpLen
+        val buf = ByteBuffer.allocate(totalLen)
+        buf.put(0x45.toByte())
+        buf.put(0x00.toByte())
+        buf.putShort(totalLen.toShort())
+        buf.putShort((ipIdCounter.getAndIncrement() and 0xFFFF).toShort())
+        buf.putShort(0x4000.toShort())
+        buf.put(64.toByte())
+        buf.put(1.toByte()) // ICMP
+        buf.putShort(0)
+        buf.putInt(srcIp)
+        buf.putInt(dstIp)
+
+        buf.put(3.toByte()) // Type 3: Destination Unreachable
+        buf.put(3.toByte()) // Code 3: Port Unreachable
+        buf.putShort(0) // Checksum placeholder
+        buf.putInt(0) // Unused
+        buf.put(original, 0, quoteLen)
+
+        val bytes = buf.array()
+        val ipCsum = computeChecksum(bytes, 0, 20)
+        bytes[10] = ((ipCsum ushr 8) and 0xFF).toByte()
+        bytes[11] = (ipCsum and 0xFF).toByte()
+
+        val icmpCsum = computeChecksum(bytes, 20, icmpLen)
+        bytes[22] = ((icmpCsum ushr 8) and 0xFF).toByte()
+        bytes[23] = (icmpCsum and 0xFF).toByte()
+        return bytes
+    }
+
     private fun buildIpv4UdpPacket(
         srcIp: Int,
         dstIp: Int,
@@ -378,32 +894,83 @@ class KotlinTunEngine(
         dstPort: Int,
         payload: ByteArray
     ): ByteArray {
-        val totalLen = 20 + 8 + payload.size
+        val udpLen = 8 + payload.size
+        val totalLen = 20 + udpLen
         val buf = ByteBuffer.allocate(totalLen)
-        // IPv4 Header
         buf.put(0x45.toByte())
         buf.put(0x00.toByte())
         buf.putShort(totalLen.toShort())
         buf.putShort((ipIdCounter.getAndIncrement() and 0xFFFF).toShort())
-        buf.putShort(0x4000.toShort()) // Don't Fragment
+        buf.putShort(0x4000.toShort())
         buf.put(64.toByte())
         buf.put(17.toByte()) // UDP
-        buf.putShort(0.toShort())
+        buf.putShort(0)
         buf.putInt(srcIp)
         buf.putInt(dstIp)
 
-        // UDP Header
-        val udpLen = 8 + payload.size
         buf.putShort(srcPort.toShort())
         buf.putShort(dstPort.toShort())
         buf.putShort(udpLen.toShort())
-        buf.putShort(0.toShort())
+        buf.putShort(0) // Checksum placeholder
         buf.put(payload)
 
         val bytes = buf.array()
         val ipChecksum = computeChecksum(bytes, 0, 20)
         bytes[10] = ((ipChecksum ushr 8) and 0xFF).toByte()
         bytes[11] = (ipChecksum and 0xFF).toByte()
+
+        val udpChecksum = computeIpv4PseudoChecksum(bytes, srcIp, dstIp, 17, 20, udpLen)
+        val finalUdpCsum = if (udpChecksum == 0) 0xFFFF else udpChecksum
+        bytes[26] = ((finalUdpCsum ushr 8) and 0xFF).toByte()
+        bytes[27] = (finalUdpCsum and 0xFF).toByte()
+        return bytes
+    }
+
+    private fun buildIpv4TcpSynAckWithMss(
+        srcIp: Int,
+        dstIp: Int,
+        srcPort: Int,
+        dstPort: Int,
+        seq: Long,
+        ack: Long,
+        mss: Int
+    ): ByteArray {
+        val tcpLen = 24 // 20 header + 4 MSS option
+        val totalLen = 20 + tcpLen
+        val buf = ByteBuffer.allocate(totalLen)
+        buf.put(0x45.toByte())
+        buf.put(0x00.toByte())
+        buf.putShort(totalLen.toShort())
+        buf.putShort((ipIdCounter.getAndIncrement() and 0xFFFF).toShort())
+        buf.putShort(0x4000.toShort())
+        buf.put(64.toByte())
+        buf.put(6.toByte())
+        buf.putShort(0)
+        buf.putInt(srcIp)
+        buf.putInt(dstIp)
+
+        buf.putShort(srcPort.toShort())
+        buf.putShort(dstPort.toShort())
+        buf.putInt(seq.toInt())
+        buf.putInt(ack.toInt())
+        buf.put(0x60.toByte()) // Data offset = 6 (24 bytes)
+        buf.put(0x12.toByte()) // SYN + ACK
+        buf.putShort(65535.toShort())
+        buf.putShort(0)
+        buf.putShort(0)
+        // TCP Option: MSS (kind=2, len=4, value=mss)
+        buf.put(2.toByte())
+        buf.put(4.toByte())
+        buf.putShort(mss.toShort())
+
+        val bytes = buf.array()
+        val ipChecksum = computeChecksum(bytes, 0, 20)
+        bytes[10] = ((ipChecksum ushr 8) and 0xFF).toByte()
+        bytes[11] = (ipChecksum and 0xFF).toByte()
+
+        val tcpChecksum = computeIpv4PseudoChecksum(bytes, srcIp, dstIp, 6, 20, tcpLen)
+        bytes[36] = ((tcpChecksum ushr 8) and 0xFF).toByte()
+        bytes[37] = (tcpChecksum and 0xFF).toByte()
         return bytes
     }
 
@@ -420,28 +987,26 @@ class KotlinTunEngine(
         val tcpLen = 20 + payload.size
         val totalLen = 20 + tcpLen
         val buf = ByteBuffer.allocate(totalLen)
-        // IPv4 Header
         buf.put(0x45.toByte())
         buf.put(0x00.toByte())
         buf.putShort(totalLen.toShort())
         buf.putShort((ipIdCounter.getAndIncrement() and 0xFFFF).toShort())
         buf.putShort(0x4000.toShort())
         buf.put(64.toByte())
-        buf.put(6.toByte()) // TCP
-        buf.putShort(0.toShort())
+        buf.put(6.toByte())
+        buf.putShort(0)
         buf.putInt(srcIp)
         buf.putInt(dstIp)
 
-        // TCP Header
         buf.putShort(srcPort.toShort())
         buf.putShort(dstPort.toShort())
         buf.putInt(seq.toInt())
         buf.putInt(ack.toInt())
-        buf.put(0x50.toByte()) // Data offset = 5 (20 bytes)
+        buf.put(0x50.toByte())
         buf.put(flags.toByte())
-        buf.putShort(65535.toShort()) // Window size
-        buf.putShort(0.toShort()) // Checksum placeholder
-        buf.putShort(0.toShort()) // Urgent pointer
+        buf.putShort(65535.toShort())
+        buf.putShort(0)
+        buf.putShort(0)
         buf.put(payload)
 
         val bytes = buf.array()
@@ -449,7 +1014,7 @@ class KotlinTunEngine(
         bytes[10] = ((ipChecksum ushr 8) and 0xFF).toByte()
         bytes[11] = (ipChecksum and 0xFF).toByte()
 
-        val tcpChecksum = computeTcpChecksum(bytes, srcIp, dstIp, 20, tcpLen)
+        val tcpChecksum = computeIpv4PseudoChecksum(bytes, srcIp, dstIp, 6, 20, tcpLen)
         bytes[36] = ((tcpChecksum ushr 8) and 0xFF).toByte()
         bytes[37] = (tcpChecksum and 0xFF).toByte()
         return bytes
@@ -460,12 +1025,11 @@ class KotlinTunEngine(
         var i = offset
         val end = offset + length
         while (i + 1 < end) {
-            val word = ((data[i].toInt() and 0xFF) shl 8) or (data[i + 1].toInt() and 0xFF)
-            sum += word
+            sum += (((data[i].toInt() and 0xFF) shl 8) or (data[i + 1].toInt() and 0xFF)).toLong()
             i += 2
         }
         if (i < end) {
-            sum += (data[i].toInt() and 0xFF) shl 8
+            sum += ((data[i].toInt() and 0xFF) shl 8).toLong()
         }
         while ((sum ushr 16) != 0L) {
             sum = (sum and 0xFFFFL) + (sum ushr 16)
@@ -473,30 +1037,62 @@ class KotlinTunEngine(
         return (sum.inv() and 0xFFFFL).toInt()
     }
 
-    private fun computeTcpChecksum(
+    private fun computeIpv4PseudoChecksum(
         packet: ByteArray,
         srcIp: Int,
         dstIp: Int,
-        tcpOffset: Int,
-        tcpLength: Int
+        protocol: Int,
+        offset: Int,
+        length: Int
     ): Int {
         var sum = 0L
         sum += ((srcIp ushr 16) and 0xFFFF).toLong()
         sum += (srcIp and 0xFFFF).toLong()
         sum += ((dstIp ushr 16) and 0xFFFF).toLong()
         sum += (dstIp and 0xFFFF).toLong()
-        sum += 6L // TCP protocol
-        sum += tcpLength.toLong()
+        sum += protocol.toLong()
+        sum += length.toLong()
 
-        var i = tcpOffset
-        val end = tcpOffset + tcpLength
+        var i = offset
+        val end = offset + length
         while (i + 1 < end) {
-            val word = ((packet[i].toInt() and 0xFF) shl 8) or (packet[i + 1].toInt() and 0xFF)
-            sum += word
+            sum += (((packet[i].toInt() and 0xFF) shl 8) or (packet[i + 1].toInt() and 0xFF)).toLong()
             i += 2
         }
         if (i < end) {
-            sum += (packet[i].toInt() and 0xFF) shl 8
+            sum += ((packet[i].toInt() and 0xFF) shl 8).toLong()
+        }
+        while ((sum ushr 16) != 0L) {
+            sum = (sum and 0xFFFFL) + (sum ushr 16)
+        }
+        return (sum.inv() and 0xFFFFL).toInt()
+    }
+
+    private fun computeIpv6UpperChecksum(
+        srcIp6: ByteArray,
+        dstIp6: ByteArray,
+        nextHeader: Int,
+        packet: ByteArray,
+        offset: Int,
+        length: Int
+    ): Int {
+        var sum = 0L
+        for (idx in 0 until 16 step 2) {
+            sum += (((srcIp6[idx].toInt() and 0xFF) shl 8) or (srcIp6[idx + 1].toInt() and 0xFF)).toLong()
+            sum += (((dstIp6[idx].toInt() and 0xFF) shl 8) or (dstIp6[idx + 1].toInt() and 0xFF)).toLong()
+        }
+        sum += ((length ushr 16) and 0xFFFF).toLong()
+        sum += (length and 0xFFFF).toLong()
+        sum += nextHeader.toLong()
+
+        var i = offset
+        val end = offset + length
+        while (i + 1 < end) {
+            sum += (((packet[i].toInt() and 0xFF) shl 8) or (packet[i + 1].toInt() and 0xFF)).toLong()
+            i += 2
+        }
+        if (i < end) {
+            sum += ((packet[i].toInt() and 0xFF) shl 8).toLong()
         }
         while ((sum ushr 16) != 0L) {
             sum = (sum and 0xFFFFL) + (sum ushr 16)
@@ -521,5 +1117,8 @@ class KotlinTunEngine(
 
     companion object {
         private val EMPTY_BYTES = ByteArray(0)
+        private const val SESSION_IDLE_TIMEOUT_MS = 120_000L
+
+        private fun seqDiff(a: Long, b: Long): Int = ((a - b) and 0xFFFFFFFFL).toInt()
     }
 }

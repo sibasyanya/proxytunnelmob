@@ -115,6 +115,7 @@ class SingBoxCoreBridge(
                 }
                 null
             }
+            "localDNSTransport" -> null
             "clearDNSCache", "startDefaultInterfaceMonitor", "closeDefaultInterfaceMonitor" -> null
             "toString" -> "ProxyTunnelPlatformInterface"
             "hashCode" -> System.identityHashCode(this)
