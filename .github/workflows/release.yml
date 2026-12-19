@@ -15,7 +15,6 @@ permissions:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   APP_SLUG: proxytunnel
-  SINGBOX_VERSION: v1.12.12
 
 jobs:
   build-release:
@@ -33,8 +32,14 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
+      - name: Accept Android SDK Licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ -x "${SDK_DIR}/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            yes | "${SDK_DIR}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -50,10 +55,10 @@ jobs:
             RAW_TAG="${GITHUB_REF#refs/tags/}"
             VER="${RAW_TAG#v}"
           else
-            VER="1.0.${GITHUB_RUN_NUMBER}"
+            VER="1.0.${GITHUB_RUN_NUMBER:-1}"
           fi
           TAG_NAME="v${VER}"
-          VER_CODE="${GITHUB_RUN_NUMBER}"
+          VER_CODE="${GITHUB_RUN_NUMBER:-1}"
           if [[ "$VER_CODE" -lt 1 ]]; then
             VER_CODE=1
           fi
@@ -75,7 +80,6 @@ jobs:
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "apk_name=${APP_SLUG}-${TAG_NAME}.apk" >> "$GITHUB_OUTPUT"
 
-          # Extract top changelog section for release notes
           python3 - "$VER" <<'PY'
           import re, sys
           ver = sys.argv[1]
@@ -101,32 +105,46 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/libs/libbox.aar
-          key: libbox-aar-${{ env.SINGBOX_VERSION }}-api26-16kb
+          key: libbox-aar-v1.12-api26-16kb
 
       - name: Build official sing-box v1.12+ libbox.aar (16 KB aligned)
         if: steps.cache-libbox.outputs.cache-hit != 'true'
         continue-on-error: true
+        timeout-minutes: 15
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p app/libs
-          if command -v go >/dev/null 2>&1; then
-            export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_SDK_ROOT}/ndk/$(ls -1 "${ANDROID_SDK_ROOT}/ndk" | sort -V | tail -n 1)}"
-            go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.5
-            go install github.com/sagernet/gomobile/cmd/gobind@v0.1.5
-            export PATH="$(go env GOPATH)/bin:$PATH"
-            gomobile init
-            git clone --depth 1 --branch "${SINGBOX_VERSION}" https://github.com/SagerNet/sing-box.git /tmp/sing-box
-            cd /tmp/sing-box
-            export CGO_LDFLAGS="-Wl,-z,max-page-size=16384"
-            gomobile bind \
-              -v \
-              -androidapi 26 \
-              -target="android/arm64,android/arm,android/amd64" \
-              -tags="with_gvisor,with_quic,with_utls,with_clash_api" \
-              -o "${GITHUB_WORKSPACE}/app/libs/libbox.aar" \
-              ./experimental/libbox
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [[ -z "${NDK_DIR}" && -d "${SDK_DIR}/ndk" ]]; then
+            NDK_DIR="${SDK_DIR}/ndk/$(ls -1 "${SDK_DIR}/ndk" | sort -V | tail -n 1)"
           fi
+          if ! command -v go >/dev/null 2>&1 || [[ -z "${NDK_DIR}" || ! -d "${NDK_DIR}" ]]; then
+            echo "Go or Android NDK unavailable; building with built-in TUN engine"
+            exit 0
+          fi
+
+          SINGBOX_TAG="$(git ls-remote --tags --refs https://github.com/SagerNet/sing-box.git 'v1.12.*' | awk '{print $2}' | sed 's|refs/tags/||' | grep -E '^v1\.12\.[0-9]+$' | sort -V | tail -n 1 || true)"
+          SINGBOX_TAG="${SINGBOX_TAG:-v1.12.0}"
+          echo "Building sing-box libbox.aar from tag ${SINGBOX_TAG}"
+
+          export ANDROID_NDK_HOME="${NDK_DIR}"
+          go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.5
+          go install github.com/sagernet/gomobile/cmd/gobind@v0.1.5
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          gomobile init
+          rm -rf /tmp/sing-box
+          git clone --depth 1 --branch "${SINGBOX_TAG}" https://github.com/SagerNet/sing-box.git /tmp/sing-box
+          cd /tmp/sing-box
+          export CGO_LDFLAGS="-Wl,-z,max-page-size=16384"
+          gomobile bind \
+            -v \
+            -androidapi 26 \
+            -target="android/arm64,android/arm,android/amd64" \
+            -tags="with_gvisor,with_quic,with_utls,with_clash_api" \
+            -o "${GITHUB_WORKSPACE}/app/libs/libbox.aar" \
+            ./experimental/libbox
 
       - name: Prepare Signing Keystore
         shell: bash
@@ -141,7 +159,7 @@ jobs:
           STORE_PASS="${SECRET_STORE_PASSWORD:-proxytunnel-release-store}"
           KEY_PASS="${SECRET_KEY_PASSWORD:-proxytunnel-release-key}"
 
-          if [[ -n "${KEYSTORE_BASE64}" ]]; then
+          if [[ -n "${KEYSTORE_BASE64:-}" ]]; then
             echo "${KEYSTORE_BASE64}" | base64 -d > my-upload-key.jks
             echo "Using keystore from GitHub Secret KEYSTORE_BASE64"
           elif [[ -f "debug.keystore.base64" ]]; then
@@ -152,8 +170,9 @@ jobs:
               -noprompt
             echo "Using keystore repackaged from debug.keystore.base64"
           else
-            # Deterministic RSA-2048 X.509 signing certificate derived from repo secrets so
-            # every CI release keeps an identical fingerprint without committing private keys.
+            # Byte-for-byte deterministic RSA-2048 X.509 certificate (2025-2055) derived from
+            # repository secrets so every CI release keeps the exact same SHA-256 fingerprint
+            # and installs cleanly over previous versions without committing private keys.
             python3 - <<'PY'
           import base64, hashlib, os, subprocess
 
@@ -205,12 +224,41 @@ jobs:
               b = n.to_bytes((n.bit_length() + 7) // 8, "big")
               return bytes([0x80 | len(b)]) + b
 
+          def der_tlv(tag: int, body: bytes) -> bytes:
+              return bytes([tag]) + der_len(len(body)) + body
+
           def der_int(v: int) -> bytes:
               b = v.to_bytes((v.bit_length() + 8) // 8, "big") if v else b"\x00"
-              return b"\x02" + der_len(len(b)) + b
+              return der_tlv(0x02, b)
 
-          def der_seq(items: bytes) -> bytes:
-              return b"\x30" + der_len(len(items)) + items
+          def der_seq(*items: bytes) -> bytes:
+              return der_tlv(0x30, b"".join(items))
+
+          def der_set(*items: bytes) -> bytes:
+              return der_tlv(0x31, b"".join(items))
+
+          def der_oid(parts) -> bytes:
+              out = bytearray([40 * parts[0] + parts[1]])
+              for p in parts[2:]:
+                  buf = [p & 0x7F]
+                  p >>= 7
+                  while p:
+                      buf.append((p & 0x7F) | 0x80)
+                      p >>= 7
+                  out.extend(reversed(buf))
+              return der_tlv(0x06, bytes(out))
+
+          def der_bitstring(data: bytes) -> bytes:
+              return der_tlv(0x03, b"\x00" + data)
+
+          def der_utf8(s: str) -> bytes:
+              return der_tlv(0x0C, s.encode("utf-8"))
+
+          def der_utc(s: str) -> bytes:
+              return der_tlv(0x17, s.encode("ascii"))
+
+          def der_gen_time(s: str) -> bytes:
+              return der_tlv(0x18, s.encode("ascii"))
 
           e = 65537
           p = det_prime(b"prime-p")
@@ -218,18 +266,43 @@ jobs:
           n = p * q
           phi = (p - 1) * (q - 1)
           d = pow(e, -1, phi)
-          key_der = der_seq(b"".join(der_int(x) for x in (0, n, e, d, p, q, d % (p - 1), d % (q - 1), pow(q, -1, p))))
-          pem = "-----BEGIN RSA PRIVATE KEY-----\n" + base64.encodebytes(key_der).decode("ascii") + "-----END RSA PRIVATE KEY-----\n"
+
+          key_der = der_seq(
+              der_int(0), der_int(n), der_int(e), der_int(d),
+              der_int(p), der_int(q), der_int(d % (p - 1)), der_int(d % (q - 1)),
+              der_int(pow(q, -1, p))
+          )
+          key_pem = "-----BEGIN RSA PRIVATE KEY-----\n" + base64.encodebytes(key_der).decode("ascii") + "-----END RSA PRIVATE KEY-----\n"
           with open("/tmp/upload.key", "w", encoding="ascii") as f:
-              f.write(pem)
+              f.write(key_pem)
+
+          # Build byte-for-byte deterministic X.509 v3 certificate (valid 2025-01-01 to 2055-01-01)
+          sha256_rsa_alg = der_seq(der_oid((1, 2, 840, 113549, 1, 1, 11)), b"\x05\x00")
+          rsa_pub_alg = der_seq(der_oid((1, 2, 840, 113549, 1, 1, 1)), b"\x05\x00")
+          pub_key_info = der_seq(rsa_pub_alg, der_bitstring(der_seq(der_int(n), der_int(e))))
+          name = der_seq(
+              der_set(der_seq(der_oid((2, 5, 4, 3)), der_utf8("ProxyTunnel Mobile"))),
+              der_set(der_seq(der_oid((2, 5, 4, 10)), der_utf8("ProxyTunnel"))),
+              der_set(der_seq(der_oid((2, 5, 4, 6)), der_tlv(0x13, b"US")))
+          )
           serial = int.from_bytes(hashlib.sha256(seed + b"serial").digest()[:8], "big") | 1
-          subprocess.check_call([
-              "openssl", "req", "-x509", "-key", "/tmp/upload.key",
-              "-out", "/tmp/upload.crt",
-              "-days", "10950",
-              "-set_serial", str(serial),
-              "-subj", "/CN=ProxyTunnel Mobile/O=ProxyTunnel/C=US"
-          ])
+          validity = der_seq(der_utc("250101000000Z"), der_gen_time("20550101000000Z"))
+          tbs_cert = der_seq(
+              der_tlv(0xA0, der_int(2)),  # v3
+              der_int(serial),
+              sha256_rsa_alg,
+              name,
+              validity,
+              name,
+              pub_key_info
+          )
+          with open("/tmp/tbs.der", "wb") as f:
+              f.write(tbs_cert)
+          sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", "/tmp/upload.key", "/tmp/tbs.der"])
+          cert_der = der_seq(tbs_cert, sha256_rsa_alg, der_bitstring(sig))
+          cert_pem = "-----BEGIN CERTIFICATE-----\n" + base64.encodebytes(cert_der).decode("ascii") + "-----END CERTIFICATE-----\n"
+          with open("/tmp/upload.crt", "w", encoding="ascii") as f:
+              f.write(cert_pem)
           PY
             openssl pkcs12 -export \
               -in /tmp/upload.crt -inkey /tmp/upload.key \
@@ -240,8 +313,8 @@ jobs:
               -destkeystore my-upload-key.jks -deststoretype JKS \
               -deststorepass "${STORE_PASS}" -destkeypass "${KEY_PASS}" \
               -alias upload -noprompt
-            rm -f /tmp/det.rnd /tmp/upload.key /tmp/upload.crt /tmp/upload.p12
-            echo "Generated deterministic signing keystore"
+            rm -f /tmp/tbs.der /tmp/upload.key /tmp/upload.crt /tmp/upload.p12
+            echo "Generated deterministic signing keystore (2025-2055)"
           fi
 
           echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> "$GITHUB_ENV"
@@ -285,7 +358,6 @@ jobs:
           curl -fsS "https://purge.jsdelivr.net/gh/${{ github.repository }}@main/CHANGELOG.md" || true
 
       - name: Notify Telegram Channel
-        if: ${{ secrets.TELEGRAM_BOT_TOKEN != '' && secrets.TELEGRAM_CHAT_ID != '' }}
         shell: bash
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -294,6 +366,11 @@ jobs:
           TAG_NAME: ${{ steps.meta.outputs.tag_name }}
           APK_NAME: ${{ steps.meta.outputs.apk_name }}
         run: |
+          set -euo pipefail
+          if [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ]]; then
+            echo "Telegram secrets not configured; skipping notification."
+            exit 0
+          fi
           python3 - <<'PY'
           import json, os, urllib.request
           token = os.environ["TELEGRAM_BOT_TOKEN"]
